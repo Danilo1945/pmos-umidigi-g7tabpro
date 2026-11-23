@@ -158,6 +158,7 @@ static unsigned int (*p_eglSwapBuffers)(void *, void *) = NULL;
 static unsigned int (*p_eglDestroySurface)(void *, void *) = NULL;
 static void *(*p_eglCreateImageKHR)(void *, void *, unsigned int, void *, const int *) = NULL;
 static unsigned int (*p_eglDestroyImageKHR)(void *, void *) = NULL;
+static unsigned int (*p_eglQueryDmaBufModifiersEXT)(void *, int, int, uint64_t *, unsigned int *, int *) = NULL;
 static void *(*p_eglCreateWindowSurface)(void *, void *, void *, const int *) = NULL;
 static unsigned int (*p_eglQuerySurface)(void *, void *, int, int *) = NULL;
 static unsigned int (*p_eglChooseConfig)(void *, const int *, void **, int, int *) = NULL;
@@ -203,6 +204,7 @@ static void init_hybris_syms(void) {
         if (p_eglGetProcAddress) {
             p_eglCreateImageKHR = p_eglGetProcAddress("eglCreateImageKHR");
             p_eglDestroyImageKHR = p_eglGetProcAddress("eglDestroyImageKHR");
+            p_eglQueryDmaBufModifiersEXT = p_eglGetProcAddress("eglQueryDmaBufModifiersEXT");
             p_eglSwapBuffersWithDamageEXT = p_eglGetProcAddress("eglSwapBuffersWithDamageEXT");
             p_glEGLImageTargetRenderbufferStorageOES = p_eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES");
         }
@@ -1141,9 +1143,48 @@ unsigned int eglSwapBuffersWithDamageKHR(void *dpy, void *surface, const int *re
 unsigned int eglBindAPI(unsigned int api);
 void *eglCreateContext(void *dpy, void *config, void *share_context, const int *attrib_list);
 
+unsigned int eglQueryDmaBufModifiersEXT(void *dpy, int format, int max_modifiers,
+                                        uint64_t *modifiers, unsigned int *external_only,
+                                        int *num_modifiers) {
+    ensure_init();
+    if (!p_eglQueryDmaBufModifiersEXT || !num_modifiers) return EGL_FALSE;
+    int total = 0;
+    if (!p_eglQueryDmaBufModifiersEXT(dpy, format, 0, NULL, NULL, &total) || total <= 0) {
+        *num_modifiers = 0;
+        return EGL_TRUE;
+    }
+    uint64_t tmp_mods[64];
+    unsigned int tmp_ext[64];
+    int cap = total > 64 ? 64 : total;
+    int got = 0;
+    if (!p_eglQueryDmaBufModifiersEXT(dpy, format, cap, tmp_mods, tmp_ext, &got)) {
+        return EGL_FALSE;
+    }
+    int has_linear = 0;
+    unsigned int linear_ext = EGL_FALSE;
+    for (int i = 0; i < got; i++) {
+        if (tmp_mods[i] == 0) {
+            has_linear = 1;
+            linear_ext = tmp_ext[i];
+            break;
+        }
+    }
+    if (!has_linear) {
+        *num_modifiers = 0;
+        return EGL_TRUE;
+    }
+    if (max_modifiers > 0 && modifiers) {
+        modifiers[0] = 0;
+        if (external_only) external_only[0] = linear_ext;
+    }
+    *num_modifiers = 1;
+    return EGL_TRUE;
+}
+
 void *eglGetProcAddress(const char *procname) {
     ensure_init();
     if (!procname) return NULL;
+    if (strcmp(procname, "eglQueryDmaBufModifiersEXT") == 0) return (void *)eglQueryDmaBufModifiersEXT;
     if (strcmp(procname, "eglGetDisplay") == 0) return (void *)eglGetDisplay;
     if (strcmp(procname, "eglGetPlatformDisplayEXT") == 0) return (void *)eglGetPlatformDisplayEXT;
     if (strcmp(procname, "eglGetPlatformDisplay") == 0) return (void *)eglGetPlatformDisplay;
