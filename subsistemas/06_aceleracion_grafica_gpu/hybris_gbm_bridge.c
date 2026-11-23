@@ -173,6 +173,7 @@ static void (*p_glBindRenderbuffer)(unsigned int, uint32_t) = NULL;
 static void (*p_glRenderbufferStorage)(unsigned int, unsigned int, int, int) = NULL;
 static void (*p_glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, uint32_t) = NULL;
 static void (*p_glEGLImageTargetRenderbufferStorageOES)(unsigned int, void *) = NULL;
+static void (*p_glFlush)(void) = NULL;
 static void (*p_glFinish)(void) = NULL;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
@@ -218,6 +219,7 @@ static void init_hybris_syms(void) {
         p_glBindRenderbuffer = dlsym(h_gles2, "glBindRenderbuffer");
         p_glRenderbufferStorage = dlsym(h_gles2, "glRenderbufferStorage");
         p_glFramebufferRenderbuffer = dlsym(h_gles2, "glFramebufferRenderbuffer");
+        p_glFlush = dlsym(h_gles2, "glFlush");
         p_glFinish = dlsym(h_gles2, "glFinish");
     }
 }
@@ -1003,7 +1005,8 @@ unsigned int eglSwapBuffers(void *dpy, void *surface) {
     ensure_init();
     if (is_gbm_surface(surface)) {
         struct gbm_surface *surf = (struct gbm_surface *)surface;
-        if (p_glFinish) p_glFinish();
+        if (p_glFlush) p_glFlush();
+        else if (p_glFinish) p_glFinish();
         surf->front_idx = surf->back_idx;
         for (int i = 1; i <= NUM_SWAP_BUFFERS; i++) {
             int cand = (surf->back_idx + i) % NUM_SWAP_BUFFERS;
