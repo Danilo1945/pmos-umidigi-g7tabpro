@@ -957,12 +957,14 @@ unsigned int eglQuerySurface(void *dpy, void *surface, int attribute, int *value
         struct gbm_surface *surf = (struct gbm_surface *)surface;
         if (attribute == EGL_WIDTH && value) { *value = (int)surf->width; return EGL_TRUE; }
         if (attribute == EGL_HEIGHT && value) { *value = (int)surf->height; return EGL_TRUE; }
+        if (attribute == 0x313D /* EGL_BUFFER_AGE_EXT */ && value) { *value = 0; return EGL_TRUE; }
         return EGL_TRUE;
     }
     if (is_wl_bridge_surface(surface)) {
         struct wl_egl_bridge_surface *surf = (struct wl_egl_bridge_surface *)surface;
         if (attribute == EGL_WIDTH && value) { *value = surf->win ? surf->win->width : surf->width; return EGL_TRUE; }
         if (attribute == EGL_HEIGHT && value) { *value = surf->win ? surf->win->height : surf->height; return EGL_TRUE; }
+        if (attribute == 0x313D /* EGL_BUFFER_AGE_EXT */ && value) { *value = 0; return EGL_TRUE; }
         return EGL_TRUE;
     }
     return p_eglQuerySurface(dpy, surface, attribute, value);
