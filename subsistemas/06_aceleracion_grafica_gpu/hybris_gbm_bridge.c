@@ -1005,8 +1005,8 @@ unsigned int eglSwapBuffers(void *dpy, void *surface) {
     ensure_init();
     if (is_gbm_surface(surface)) {
         struct gbm_surface *surf = (struct gbm_surface *)surface;
-        if (p_glFlush) p_glFlush();
-        else if (p_glFinish) p_glFinish();
+        if (p_glFinish) p_glFinish();
+        else if (p_glFlush) p_glFlush();
         surf->front_idx = surf->back_idx;
         for (int i = 1; i <= NUM_SWAP_BUFFERS; i++) {
             int cand = (surf->back_idx + i) % NUM_SWAP_BUFFERS;
