@@ -146,8 +146,24 @@ const char *libseat_seat_name(void *seat) {
     return "seat0";
 }
 
+static int is_str_prefix(const char *s, const char *p) {
+    if (!s || !p) return 0;
+    while (*p) {
+        if (*s != *p) return 0;
+        s++;
+        p++;
+    }
+    return 1;
+}
+
 int libseat_open_device(void *seat, const char *path, int *fd_out) {
     if (!path || !fd_out) return -1;
+    // NO permitir que Phoc/wlroots abra event0 (mtk-kpd) ni event3 (mtk-pmic-keys),
+    // ya que son gestionados exclusivamente por tablet_power_daemon para Volumen y Power.
+    if (is_str_prefix(path, "/dev/input/event0") || is_str_prefix(path, "/dev/input/event3") ||
+        is_str_prefix(path, "/sysroot/dev/input/event0") || is_str_prefix(path, "/sysroot/dev/input/event3")) {
+        return -1;
+    }
     int fd = (int)my_sys_openat(-100 /* AT_FDCWD */, path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         log_msg("[libseat-direct] Error abriendo device: ");

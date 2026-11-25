@@ -83,9 +83,12 @@ def check_jack_state(fd):
     except Exception:
         return False
 
-def configure_gain_levels():
+def configure_gain_levels(vol=None):
     """Configura ganancia calibrada de hardware a fidelidad Hi-Fi óptima sin saturación ni siseo, y activa captura de micrófono."""
-    run_mixer("cset numid=27 32768")    # ADDA_DL_GAIN = 32768 (nivel nominal perfecto sin sobrecarga AGC)
+    if vol is None:
+        vol, _ = get_current_volume()
+    hw_gain = max(0, min(65535, int(vol * 65535)))
+    run_mixer(f"cset numid=27 {hw_gain}") # ADDA_DL_GAIN escalado con el volumen actual
     run_mixer("cset numid=299 12")      # Headset Volume (12/18 = ganancia analógica limpia sin ruido blanco)
     run_mixer("cset numid=300 12")      # Lineout Volume (12/18 = ganancia analógica limpia)
     run_mixer("cset numid=324 0")       # LOL Mux -> Open (evita diafonía)
@@ -135,6 +138,9 @@ def sync_hardware_state(force=False):
     should_mute = (vol <= 0.01 or is_muted)
 
     if not force and is_hardware_muted == should_mute:
+        if not should_mute:
+            hw_gain = max(0, min(65535, int(vol * 65535)))
+            run_mixer(f"cset numid=27 {hw_gain}")
         return
 
     is_hardware_muted = should_mute

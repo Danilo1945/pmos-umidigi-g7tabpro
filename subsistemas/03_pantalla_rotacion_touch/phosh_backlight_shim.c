@@ -1,7 +1,10 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct _GList {
     void *data;
@@ -11,6 +14,7 @@ typedef struct _GList {
 
 static void *g_fake_bl_dev = NULL;
 static void *g_backlight_enum = NULL;
+static int g_bl_fd = -1;
 
 static GList *(*real_query_by_subsystem)(void *client, const char *subsys) = NULL;
 static const char *(*real_get_name)(void *dev) = NULL;
@@ -24,6 +28,10 @@ static void *(*real_g_object_ref)(void *obj) = NULL;
 static void (*real_g_object_unref)(void *obj) = NULL;
 static GList *(*real_g_list_prepend)(GList *list, void *data) = NULL;
 static void (*real_g_list_free)(GList *list) = NULL;
+static void (*real_g_dbus_proxy_call)(void *proxy, const char *method_name, void *parameters,
+                                      int flags, int timeout_msec, void *cancellable,
+                                      void *callback, void *user_data) = NULL;
+static void (*real_g_variant_get)(void *value, const char *format_string, ...) = NULL;
 
 static void init_syms(void) {
     if (real_get_name) return;
@@ -39,6 +47,44 @@ static void init_syms(void) {
     real_g_object_unref = dlsym(RTLD_NEXT, "g_object_unref");
     real_g_list_prepend = dlsym(RTLD_NEXT, "g_list_prepend");
     real_g_list_free = dlsym(RTLD_NEXT, "g_list_free");
+    real_g_dbus_proxy_call = dlsym(RTLD_NEXT, "g_dbus_proxy_call");
+    real_g_variant_get = dlsym(RTLD_NEXT, "g_variant_get");
+}
+
+static void fast_write_backlight(unsigned int val) {
+    if (val > 0 && val < 10) val = 10;
+    if (val > 255) val = 255;
+    if (g_bl_fd < 0) {
+        g_bl_fd = open("/sys/class/leds/lcd-backlight/brightness", O_WRONLY | O_CLOEXEC);
+        if (g_bl_fd < 0) {
+            g_bl_fd = open("/sys/devices/platform/soc/soc:mtk_leds/leds/lcd-backlight/brightness", O_WRONLY | O_CLOEXEC);
+        }
+    }
+    if (g_bl_fd >= 0) {
+        char buf[16];
+        int len = snprintf(buf, sizeof(buf), "%u\n", val);
+        if (pwrite(g_bl_fd, buf, len, 0) < 0) {
+            close(g_bl_fd);
+            g_bl_fd = -1;
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+void g_dbus_proxy_call(void *proxy, const char *method_name, void *parameters,
+                       int flags, int timeout_msec, void *cancellable,
+                       void *callback, void *user_data) {
+    init_syms();
+    if (method_name && strcmp(method_name, "SetBrightness") == 0 && parameters && real_g_variant_get) {
+        const char *subsys = NULL;
+        const char *devname = NULL;
+        unsigned int val = 35;
+        real_g_variant_get(parameters, "(&s&su)", &subsys, &devname, &val);
+        fast_write_backlight(val);
+    }
+    if (real_g_dbus_proxy_call) {
+        real_g_dbus_proxy_call(proxy, method_name, parameters, flags, timeout_msec, cancellable, callback, user_data);
+    }
 }
 
 static GList *filter_lcd_backlight(GList *leds) {

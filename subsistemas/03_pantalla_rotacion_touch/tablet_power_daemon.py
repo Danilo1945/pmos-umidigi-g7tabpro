@@ -52,37 +52,47 @@ def release_static_backlight_locks():
         subprocess.run(f"umount -l {bp} 2>/dev/null || true", shell=True)
         subprocess.run(f"chmod 666 {bp} 2>/dev/null || true", shell=True)
 
+_cached_phosh_pid = None
+
 def get_session_dbus_address():
-    """Obtiene siempre la dirección D-Bus de la sesión activa de Phosh en tiempo real."""
-    # Priorizar el proceso phosh activo
-    try:
-        out = subprocess.check_output(["pidof", "phosh"], stderr=subprocess.DEVNULL).decode().strip()
-        for pid in out.split():
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                for item in f.read().split(b"\0"):
+    """Obtiene siempre la dirección D-Bus de la sesión activa de Phosh en tiempo real sin fork de subprocesos."""
+    global _cached_phosh_pid, _cached_session_addr
+    if _cached_phosh_pid and _cached_session_addr and os.path.exists(f"/proc/{_cached_phosh_pid}/comm"):
+        try:
+            with open(f"/proc/{_cached_phosh_pid}/comm", "r") as f:
+                if f.read().strip() == "phosh":
+                    if _cached_session_addr.startswith("unix:path="):
+                        sock_path = _cached_session_addr.split("unix:path=", 1)[1].split(",", 1)[0]
+                        if os.path.exists(sock_path):
+                            return _cached_session_addr
+                    else:
+                        return _cached_session_addr
+        except Exception:
+            pass
+
+    _cached_phosh_pid = None
+    _cached_session_addr = None
+
+    for pdir in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(f"{pdir}/comm", "r") as cf:
+                if cf.read().strip() != "phosh":
+                    continue
+            with open(f"{pdir}/environ", "rb") as ef:
+                for item in ef.read().split(b"\0"):
                     if item.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
                         addr = item.split(b"=", 1)[1].decode("utf-8")
+                        _cached_phosh_pid = os.path.basename(pdir)
+                        _cached_session_addr = addr
                         os.environ["DBUS_SESSION_BUS_ADDRESS"] = addr
                         return addr
-    except Exception:
-        pass
-
-    for p in glob.glob('/proc/[0-9]*/environ'):
-        try:
-            with open(p, 'rb') as f:
-                env = f.read().split(b'\0')
-            for item in env:
-                if item.startswith(b'DBUS_SESSION_BUS_ADDRESS='):
-                    addr = item.split(b'=', 1)[1].decode('utf-8')
-                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = addr
-                    return addr
         except Exception:
             pass
     return os.environ.get("DBUS_SESSION_BUS_ADDRESS")
 
 def get_phosh_session_bus():
     """Crea o reutiliza una conexión Gio.DBusConnection directa al bus de sesión actual de Phosh."""
-    global _cached_session_addr, _cached_session_conn
+    global _cached_session_addr, _cached_session_conn, _cached_phosh_pid
     addr = get_session_dbus_address()
     if not addr:
         return None
@@ -97,6 +107,8 @@ def get_phosh_session_bus():
     except Exception as e:
         print(f"[-] Error conectando al bus de sesión ({addr}): {e}", flush=True)
         _cached_session_conn = None
+        _cached_session_addr = None
+        _cached_phosh_pid = None
         return None
 
 def grab_touchscreen(grab=True):
@@ -188,6 +200,19 @@ def set_cpu_and_gpu_power(active=True):
         except Exception:
             pass
 
+        # 2.5. Deshabilitar estados cpuidle profundos (state3..6: mcusysoff, system_mem, system_pll, system_bus)
+        # mientras la pantalla está activa para evitar que el SoC apague clk26m/infra_bus y pierda
+        # interrupciones edge de mtk-kpd (botones físicos de volumen) cuando no hay audio reproduciéndose.
+        for c in range(8):
+            for st in (3, 4, 5, 6):
+                dp = f"/sys/devices/system/cpu/cpu{c}/cpuidle/state{st}/disable"
+                try:
+                    if os.path.exists(dp):
+                        with open(dp, "w") as f:
+                            f.write("1\n")
+                except Exception:
+                    pass
+
         # 3. Escalado de alto rendimiento de GPU ARM Mali-G57 MC2 (desbloquear THERMAL_AP falso y fijar OPP 15 = 812 MHz)
         try:
             if os.path.exists("/proc/gpufreqv2/limit_table"):
@@ -230,6 +255,16 @@ def set_cpu_and_gpu_power(active=True):
             try:
                 if os.path.exists(p):
                     with open(p, "w") as f:
+                        f.write("0\n")
+            except Exception:
+                pass
+
+        # 2.5. Rehabilitar estados cpuidle profundos en cpu0 durante reposo para máximo ahorro de batería
+        for st in (3, 4, 5, 6):
+            dp = f"/sys/devices/system/cpu/cpu0/cpuidle/state{st}/disable"
+            try:
+                if os.path.exists(dp):
+                    with open(dp, "w") as f:
                         f.write("0\n")
             except Exception:
                 pass
@@ -289,13 +324,15 @@ def lock_screen():
 saved_transform = "180"
 
 def get_current_transform():
-    """Lee la transformación actual de DSI-1 (ej. '180', '90', '270', 'normal') sin fork de shell."""
+    """Lee la transformación actual de DSI-1 (ej. '180', '90', '270', 'normal') sin fork de shell ni LD_PRELOAD."""
     try:
-        env = os.environ.copy()
-        env["WAYLAND_DISPLAY"] = "wayland-0"
-        env["XDG_RUNTIME_DIR"] = "/tmp/runtime-root"
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XDG_RUNTIME_DIR": "/tmp/runtime-root",
+        }
         args = ["/usr/bin/wlr-randr"] if os.path.exists("/usr/bin/wlr-randr") else ["chroot", "/sysroot", "/usr/bin/wlr-randr"]
-        out = subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL).decode()
+        out = subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL, timeout=1.0).decode()
         for line in out.splitlines():
             line = line.strip()
             if line.startswith("Transform:"):
@@ -409,6 +446,47 @@ def set_wifi_radio(on=True):
     except Exception:
         pass
 
+def is_usb_charger_connected():
+    """Detecta si el cargador USB (VBUS >= 4.1V o MT6375 online) está conectado."""
+    for p in [
+        "/sys/class/power_supply/11017000.i2c:mt6375@34:chg/online",
+        "/sys/devices/platform/soc/11017000.i2c/i2c-5/5-0034/11017000.i2c:mt6375@34:chg/power_supply/11017000.i2c:mt6375@34:chg/online",
+    ]:
+        try:
+            if os.path.exists(p):
+                with open(p, "r") as f:
+                    if f.read().strip() == "1":
+                        return True
+        except Exception:
+            pass
+    for adc in glob.glob("/sys/bus/iio/devices/iio:device*/in_voltage1_raw"):
+        try:
+            with open(adc, "r") as f:
+                raw = int(f.read().strip())
+                if int(raw * 6.25) >= 4100:
+                    return True
+        except Exception:
+            pass
+    return False
+
+def kick_hardware_charger():
+    """Refresca el watchdog hardware del cargador Sub-PMIC MT6375 para que la carga continúe con pantalla bloqueada."""
+    chg_dir = "/sys/class/power_supply/11017000.i2c:mt6375@34:chg"
+    if not os.path.exists(chg_dir):
+        return
+    for attr, val in [
+        ("online", "1"),
+        ("constant_charge_voltage", "4350"),
+        ("input_current_limit", "2000"),
+        ("constant_charge_current", "2000"),
+        ("status", "1"),
+    ]:
+        try:
+            with open(f"{chg_dir}/{attr}", "w") as f:
+                f.write(f"{val}\n")
+        except Exception:
+            pass
+
 def enter_kernel_s2idle():
     """Intenta suspender el SoC en s2idle (/sys/power/state = mem). Retorna True si durmió y despertó."""
     for attempt in range(4):
@@ -433,7 +511,8 @@ def sleep_tablet():
     try:
         if not is_screen_on:
             return
-        print("[*] Suspensión real (s2idle): bloqueando Phosh, apagando DSI-1, radios y entrando a mem...", flush=True)
+        charging_active = is_usb_charger_connected()
+        print(f"[*] Bloqueo / Suspensión solicitado (cargador_conectado={charging_active})...", flush=True)
         cur = get_current_backlight()
         if cur >= MIN_SAFE_BRIGHTNESS:
             saved_backlight_level = min(cur, MAX_SAFE_BRIGHTNESS)
@@ -456,8 +535,20 @@ def sleep_tablet():
         time.sleep(0.05)
         subprocess.call("killall -STOP phoc 2>/dev/null || true", shell=True)
 
-        # 5. Congelar navegadores y cerrar /dev/stpbt (Bluetooth) para liberar 1100c000.btif
+        # 5. Congelar navegadores
         subprocess.call("killall -STOP firefox-real firefox 2>/dev/null || true", shell=True)
+
+        if charging_active:
+            # MODO SMART CHARGING STANDBY:
+            # No congelamos el kernel en /sys/power/state para que el watchdog de 40s del Sub-PMIC MT6375
+            # siga recibiendo pulsos de carga a 2000 mA y la conexión USB no caiga, pero apagamos cores 1..7,
+            # pantalla DSI-1, backlight y GPU al mínimo.
+            set_cpu_and_gpu_power(active=False)
+            kick_hardware_charger()
+            print("[+] Smart Charging Standby activo: pantalla apagada y bloqueada, CPU cores 1-7 offline, cargando batería a 2000 mA.", flush=True)
+            return
+
+        # Si NO está cargando, cerrar Bluetooth y Wi-Fi para entrar en s2idle profundo
         bt_check = subprocess.run("pgrep -f tablet_bt_daemon.py >/dev/null 2>&1", shell=True)
         _bt_was_running = (bt_check.returncode == 0)
         if _bt_was_running:
@@ -570,68 +661,90 @@ def toggle_screen_power():
         wake_tablet()
 
 def show_volume_osd(vol, is_muted=False):
-    try:
-        from gi.repository import Gio, GLib
-        bus = get_phosh_session_bus()
-        if not bus:
+    global _cached_session_conn, _cached_session_addr, _cached_phosh_pid
+    from gi.repository import Gio, GLib
+    level = max(0.0, min(1.0, float(vol)))
+    if is_muted or level <= 0.03:
+        icon_name = 'audio-volume-muted-symbolic'
+    elif level < 0.35:
+        icon_name = 'audio-volume-low-symbolic'
+    elif level < 0.70:
+        icon_name = 'audio-volume-medium-symbolic'
+    else:
+        icon_name = 'audio-volume-high-symbolic'
+    params = {
+        'icon': GLib.Variant('s', icon_name),
+        'label': GLib.Variant('s', f'Volumen ({int(round(level * 100))}%)'),
+        'level': GLib.Variant('d', level),
+        'max-level': GLib.Variant('d', 1.0)
+    }
+    variant_params = GLib.Variant('(a{sv})', (params,))
+    for attempt in range(2):
+        try:
+            bus = get_phosh_session_bus()
+            if not bus:
+                return
+            bus.call_sync(
+                'org.gnome.Shell',
+                '/org/gnome/Shell',
+                'org.gnome.Shell',
+                'ShowOSD',
+                variant_params,
+                None,
+                Gio.DBusCallFlags.NONE,
+                300,
+                None
+            )
             return
-        level = max(0.0, min(1.0, float(vol)))
-        if is_muted or level <= 0.03:
-            icon_name = 'audio-volume-muted-symbolic'
-        elif level < 0.35:
-            icon_name = 'audio-volume-low-symbolic'
-        elif level < 0.70:
-            icon_name = 'audio-volume-medium-symbolic'
-        else:
-            icon_name = 'audio-volume-high-symbolic'
-        params = {
-            'icon': GLib.Variant('s', icon_name),
-            'label': GLib.Variant('s', f'Volumen ({int(level * 100)}%)'),
-            'level': GLib.Variant('d', level),
-            'max-level': GLib.Variant('d', 1.0)
-        }
-        bus.call(
-            'org.gnome.Shell',
-            '/org/gnome/Shell',
-            'org.gnome.Shell',
-            'ShowOSD',
-            GLib.Variant('(a{sv})', (params,)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            500,
-            None,
-            None
-        )
-    except Exception as e:
-        print(f"[-] Error mostrando OSD de volumen: {e}", flush=True)
+        except Exception as e:
+            _cached_session_conn = None
+            _cached_session_addr = None
+            _cached_phosh_pid = None
+            if attempt == 1:
+                print(f"[-] Error mostrando OSD de volumen: {e}", flush=True)
 
-def _run_audio_cmd(cmd):
+_cached_vol_pct = None
+_cached_vol_muted = False
+_last_vol_sync_ts = 0.0
+
+def _run_audio_cmd(cmd, wait=True):
     if os.path.exists("/usr/bin/pactl"):
-        return subprocess.run(f"XDG_RUNTIME_DIR=/tmp/runtime-root {cmd} 2>/dev/null", shell=True, capture_output=True, text=True)
-    return subprocess.run(f"chroot /sysroot env XDG_RUNTIME_DIR=/tmp/runtime-root {cmd} 2>/dev/null", shell=True, capture_output=True, text=True)
+        full = f"export XDG_RUNTIME_DIR=/tmp/runtime-root; {cmd} 2>/dev/null"
+    else:
+        full = f"chroot /sysroot env XDG_RUNTIME_DIR=/tmp/runtime-root /bin/sh -c '{cmd}' 2>/dev/null"
+    if wait:
+        return subprocess.run(full, shell=True, capture_output=True, text=True)
+    else:
+        return subprocess.Popen(full, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def get_pipewire_volume():
     """Lee el volumen en la misma escala porcentual cúbica de PulseAudio/Phosh."""
+    global _cached_vol_pct, _cached_vol_muted, _last_vol_sync_ts
     try:
-        res_v = _run_audio_cmd("pactl get-sink-volume @DEFAULT_SINK@")
-        res_m = _run_audio_cmd("pactl get-sink-mute @DEFAULT_SINK@")
+        res_v = _run_audio_cmd("pactl get-sink-volume @DEFAULT_SINK@", wait=True)
+        res_m = _run_audio_cmd("pactl get-sink-mute @DEFAULT_SINK@", wait=True)
         is_muted = "yes" in res_m.stdout.lower()
         import re
         m = re.search(r'(\d+)%', res_v.stdout)
         if m:
-            return min(1.0, max(0.0, int(m.group(1)) / 100.0)), is_muted
+            val = min(1.0, max(0.0, int(m.group(1)) / 100.0))
+            _cached_vol_pct = int(round(val * 100))
+            _cached_vol_muted = is_muted
+            _last_vol_sync_ts = time.time()
+            return val, is_muted
     except Exception:
         pass
     try:
-        res = subprocess.run(
-            "XDG_RUNTIME_DIR=/tmp/runtime-root wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null",
-            shell=True, capture_output=True, text=True
-        )
+        res = _run_audio_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@", wait=True)
         out = res.stdout.strip()
         is_muted = "[MUTED]" in out
         parts = out.split()
         if len(parts) >= 2:
-            return float(parts[1]), is_muted
+            val = float(parts[1])
+            _cached_vol_pct = int(round(val * 100))
+            _cached_vol_muted = is_muted
+            _last_vol_sync_ts = time.time()
+            return val, is_muted
     except Exception:
         pass
     return 0.5, False
@@ -641,16 +754,22 @@ def adjust_volume(up=True):
         vol, is_muted = get_pipewire_volume()
         pct = int(round(vol * 100))
         if up:
-            _run_audio_cmd("pactl set-sink-mute @DEFAULT_SINK@ 0")
             new_pct = min(100, pct + 5) if not is_muted else max(10, pct)
-            _run_audio_cmd(f"pactl set-sink-volume @DEFAULT_SINK@ {new_pct}%")
+            new_muted = False
+            _run_audio_cmd(
+                f"pactl set-sink-mute @DEFAULT_SINK@ 0 && pactl set-sink-volume @DEFAULT_SINK@ {new_pct}%",
+                wait=True
+            )
         else:
             new_pct = max(0, pct - 5)
-            _run_audio_cmd(f"pactl set-sink-volume @DEFAULT_SINK@ {new_pct}%")
-            _run_audio_cmd(f"pactl set-sink-mute @DEFAULT_SINK@ {1 if new_pct == 0 else 0}")
-        vol, is_muted = get_pipewire_volume()
-        print(f"[+] Volumen ajustado: {int(round(vol * 100))}% (muted={is_muted})", flush=True)
-        show_volume_osd(vol, is_muted)
+            new_muted = (new_pct == 0)
+            _run_audio_cmd(
+                f"pactl set-sink-volume @DEFAULT_SINK@ {new_pct}% && pactl set-sink-mute @DEFAULT_SINK@ {1 if new_muted else 0}",
+                wait=True
+            )
+        show_volume_osd(new_pct / 100.0, new_muted)
+        ts = time.strftime("%H:%M:%S")
+        print(f"[{ts}] [+] Volumen ajustado: {new_pct}% (muted={new_muted})", flush=True)
     except Exception as e:
         print(f"[-] Error ajustando volumen: {e}", flush=True)
 
@@ -862,6 +981,9 @@ def start_dbus_services():
         <property name="IconName" type="s" access="read"/>
         <property name="Chassis" type="s" access="read"/>
         <property name="OperatingSystemPrettyName" type="s" access="read"/>
+        <property name="HardwareVendor" type="s" access="read"/>
+        <property name="HardwareModel" type="s" access="read"/>
+        <property name="FirmwareVersion" type="s" access="read"/>
       </interface>
     </node>
     '''
@@ -878,6 +1000,12 @@ def start_dbus_services():
             return GLib.Variant('s', 'tablet')
         elif prop == 'OperatingSystemPrettyName':
             return GLib.Variant('s', 'postmarketOS v24.12 (GKI 5.10)')
+        elif prop == 'HardwareVendor':
+            return GLib.Variant('s', 'UMIDIGI')
+        elif prop == 'HardwareModel':
+            return GLib.Variant('s', 'G7 Tab Pro (MT6789 Helio G99)')
+        elif prop == 'FirmwareVersion':
+            return GLib.Variant('s', 'UMIDIGI_G7_Tab_Pro_E_V1.0')
         return None
 
     def on_hostname_bus_acquired(conn, name):
@@ -918,6 +1046,7 @@ def start_dbus_services():
         <method name="Logout">
           <arg type="u" name="mode" direction="in"/>
         </method>
+        <property name="Renderer" type="s" access="read"/>
       </interface>
     </node>
     '''
@@ -940,6 +1069,11 @@ def start_dbus_services():
         else:
             invocation.return_value(None)
 
+    def handle_session_get_prop(conn, sender, path, iface, prop):
+        if prop == 'Renderer':
+            return GLib.Variant('s', 'ARM Mali-G57 MC2 (Valhall r32p1)')
+        return None
+
     def on_screensaver_signal(conn, sender, path, iface, signal, params):
         if signal == "ActiveChanged":
             if is_screen_on:
@@ -957,7 +1091,9 @@ def start_dbus_services():
             sbus.register_object(
                 '/org/gnome/SessionManager',
                 session_node_info.interfaces[0],
-                handle_session_method, None, None
+                handle_session_method,
+                handle_session_get_prop,
+                None
             )
             Gio.bus_own_name_on_connection(sbus, 'org.gnome.SessionManager', Gio.BusNameOwnerFlags.NONE, None, None)
             sbus.signal_subscribe(
@@ -976,7 +1112,49 @@ def start_dbus_services():
     loop = GLib.MainLoop()
     loop.run()
 
-def get_grabbed_devices():
+def _find_volume_daemon_pid():
+    for pdir in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(f"{pdir}/comm", "r") as f:
+                if f.read().strip() == "tablet_volume_d":
+                    return int(os.path.basename(pdir))
+        except Exception:
+            pass
+    return None
+
+def _ensure_volume_daemon():
+    if _find_volume_daemon_pid() is not None:
+        return True
+    for bin_path in ["/usr/bin/tablet_volume_daemon", "/sysroot/usr/bin/tablet_volume_daemon"]:
+        if os.path.exists(bin_path):
+            try:
+                if bin_path.startswith("/sysroot"):
+                    subprocess.Popen(
+                        "nohup chroot /sysroot /usr/bin/tablet_volume_daemon >/var/log/tablet_volume.log 2>&1 &",
+                        shell=True
+                    )
+                else:
+                    subprocess.Popen(
+                        f"nohup {bin_path} >/var/log/tablet_volume.log 2>&1 &",
+                        shell=True
+                    )
+                time.sleep(0.2)
+                return True
+            except Exception:
+                pass
+    return False
+
+def _signal_volume_daemon(up=True):
+    pid = _find_volume_daemon_pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGUSR1 if up else signal.SIGUSR2)
+            return True
+        except Exception:
+            pass
+    return False
+
+def get_grabbed_devices(include_kpd=True):
     devs = {}
     for ev in sorted(glob.glob('/dev/input/event*')):
         try:
@@ -986,7 +1164,7 @@ def get_grabbed_devices():
             if os.path.exists(name_file):
                 with open(name_file, "r") as f:
                     dname = f.read().strip()
-            if "mtk-pmic-keys" in dname or "mtk-kpd" in dname:
+            if "mtk-pmic-keys" in dname or (include_kpd and "mtk-kpd" in dname):
                 fd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
                 try:
                     fcntl.ioctl(fd, EVIOCGRAB, 1)
@@ -998,9 +1176,86 @@ def get_grabbed_devices():
             pass
     return devs
 
+def ensure_cpuinfo_model_name():
+    """Inyecta 'model name : MediaTek Helio G99 (MT6789) Octa-Core' en /proc/cpuinfo para que GNOME Settings Acerca de muestre el procesador en ARM64."""
+    try:
+        with open("/proc/cpuinfo", "r") as f:
+            content = f.read()
+        if "model name" in content:
+            return
+        lines = []
+        for line in content.splitlines():
+            lines.append(line)
+            if line.startswith("processor"):
+                lines.append("model name\t: MediaTek Helio G99 (MT6789) Octa-Core")
+        custom_text = "\n".join(lines) + "\n"
+        for target_tmp, target_proc in [
+            ("/tmp/cpuinfo_custom", "/proc/cpuinfo"),
+            ("/sysroot/run/cpuinfo_custom", "/sysroot/proc/cpuinfo"),
+            ("/run/cpuinfo_custom", "/proc/cpuinfo"),
+        ]:
+            d = os.path.dirname(target_tmp)
+            if os.path.isdir(d) and os.path.exists(target_proc):
+                with open(target_tmp, "w") as f:
+                    f.write(custom_text)
+                subprocess.call(["mount", "--bind", target_tmp, target_proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"[-] Aviso en ensure_cpuinfo_model_name: {e}", flush=True)
+
+def ensure_block_devices_for_udisks():
+    """Notifica a udev los dispositivos de bloque (UFS sdc y loop0p2) para que UDisks2 y GNOME Settings muestren la Capacidad del Disco."""
+    try:
+        for b in [
+            "/sys/class/block/sdc",
+            "/sys/class/block/sdc61",
+            "/sys/class/block/loop0",
+            "/sys/class/block/loop0p1",
+            "/sys/class/block/loop0p2",
+        ]:
+            uev = f"{b}/uevent"
+            if os.path.exists(uev):
+                with open(uev, "w") as f:
+                    f.write("change\n")
+    except Exception:
+        pass
+
+def housekeeping_worker():
+    """Hilo secundario para tareas periódicas (rotación, afinidades CPU, backlight watchdog y carga en reposo) sin bloquear la lectura de teclas."""
+    last_check_hw = time.time()
+    last_check_rot = time.time()
+    last_save_time = 0.0
+    while True:
+        time.sleep(2.0)
+        now = time.time()
+        try:
+            if now - last_check_rot >= 2.0:
+                last_check_rot = now
+                check_and_remap_rotation()
+                optimize_thread_affinities()
+            if now > 1700000000 and (now - last_save_time >= 60.0):
+                last_save_time = now
+                try:
+                    with open("/var/lib/last_valid_time", "w") as tf:
+                        tf.write(str(int(now)) + "\n")
+                except Exception:
+                    pass
+            if now - last_check_hw >= 2.0:
+                last_check_hw = now
+                if is_screen_on:
+                    cur_b = get_current_backlight()
+                    if cur_b < MIN_SAFE_BRIGHTNESS or cur_b > MAX_SAFE_BRIGHTNESS:
+                        set_backlight_hardware(saved_backlight_level)
+                else:
+                    if is_usb_charger_connected():
+                        kick_hardware_charger()
+        except Exception:
+            pass
+
 def main():
-    print("[+] tablet_power_daemon v4: Iniciando controlador optimizado (schedutil, Hotplug deep standby)...", flush=True)
+    print("[+] tablet_power_daemon v5: Iniciando controlador optimizado (Smart Charging Standby, Fast Audio/Brightness, SysInfo)...", flush=True)
     release_static_backlight_locks()
+    ensure_cpuinfo_model_name()
+    ensure_block_devices_for_udisks()
     set_backlight_hardware(saved_backlight_level)
     set_cpu_and_gpu_power(active=True)
 
@@ -1009,44 +1264,24 @@ def main():
     except Exception:
         pass
 
-    t = threading.Thread(target=start_dbus_services, daemon=True)
-    t.start()
+    t_dbus = threading.Thread(target=start_dbus_services, daemon=True)
+    t_dbus.start()
 
-    devs = get_grabbed_devices()
+    t_hk = threading.Thread(target=housekeeping_worker, daemon=True)
+    t_hk.start()
 
-    last_check_hw = time.time()
-    last_check_rot = time.time()
-    last_save_time = 0.0
+    devs = get_grabbed_devices(include_kpd=True)
 
     while True:
-        now = time.time()
-        if now - last_check_rot > 2.0:
-            last_check_rot = now
-            check_and_remap_rotation()
-            optimize_thread_affinities()
-        if now > 1700000000 and (now - last_save_time > 60.0):
-            last_save_time = now
-            try:
-                with open("/var/lib/last_valid_time", "w") as tf:
-                    tf.write(str(int(now)) + "\n")
-            except Exception:
-                pass
-        if now - last_check_hw > 2.0:
-            last_check_hw = now
-            if is_screen_on:
-                cur_b = get_current_backlight()
-                if cur_b < MIN_SAFE_BRIGHTNESS or cur_b > MAX_SAFE_BRIGHTNESS:
-                    set_backlight_hardware(saved_backlight_level)
-
         if not devs:
-            time.sleep(1)
-            devs = get_grabbed_devices()
+            time.sleep(0.5)
+            devs = get_grabbed_devices(include_kpd=True)
             continue
 
         try:
-            r, _, _ = select.select(list(devs.keys()), [], [], 0.5)
+            r, _, _ = select.select(list(devs.keys()), [], [], 1.0)
         except Exception:
-            devs = get_grabbed_devices()
+            devs = get_grabbed_devices(include_kpd=True)
             continue
 
         for fd in r:
@@ -1058,7 +1293,7 @@ def main():
                     sec, usec, etype, code, val = struct.unpack(EVENT_FORMAT, raw[offset:offset + EVENT_SIZE])
                     if etype == EV_KEY and val in (1, 2):
                         if code == KEY_POWER and val == 1:
-                            toggle_screen_power()
+                            threading.Thread(target=toggle_screen_power, daemon=True).start()
                         elif code == KEY_VOLUMEUP:
                             adjust_volume(up=True)
                         elif code == KEY_VOLUMEDOWN:
