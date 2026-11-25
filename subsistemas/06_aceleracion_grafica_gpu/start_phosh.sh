@@ -21,9 +21,12 @@ done
 chmod 000 /usr/libexec/feedbackd /sysroot/usr/libexec/feedbackd 2>/dev/null || true
 rm -f /sysroot/usr/share/dbus-1/services/org.sigxcpu.Feedback.service /usr/share/dbus-1/services/org.sigxcpu.Feedback.service 2>/dev/null || true
 
-# Fijar CPU en performance en todos los núcleos (Cortex-A76 @ 2.2 GHz + Cortex-A55 @ 2.0 GHz)
+# Fijar CPU en schedutil en todos los núcleos (escala dinámica A76 / A55) y DVFSRC en simple_ondemand
 for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    echo performance > "$gov" 2>/dev/null || true
+    echo schedutil > "$gov" 2>/dev/null || true
+done
+for dg in /sys/class/devfreq/*dvfsrc*/governor; do
+    [ -f "$dg" ] && echo simple_ondemand > "$dg" 2>/dev/null || true
 done
 
 # 2. Liberar bind-mounts estáticos de brillo y fijar nivel inicial seguro anti-UVLO (15/255)
@@ -48,18 +51,21 @@ if ! grep -q "mali_kbase" /proc/modules 2>/dev/null; then
 fi
 chmod 666 /dev/mali0 /sysroot/dev/mali0 /dev/dma_heap/* /sysroot/dev/dma_heap/* 2>/dev/null || true
 
-# Configuración de alto rendimiento para GPU Mali-G57 (812 MHz - 1.1 GHz / OPP 15)
+# Configuración dinámica DVFS para GPU Mali-G57 (390 - 880 MHz bajo demanda)
 if [ -d /proc/gpufreqv2 ]; then
     echo "switch 2 0 0" > /proc/gpufreqv2/limit_table 2>/dev/null || true
-    echo 15 > /proc/gpufreqv2/fix_target_opp_index 2>/dev/null || true
+    echo -1 > /proc/gpufreqv2/fix_target_opp_index 2>/dev/null || true
 fi
-for mg in /sys/class/devfreq/*.mali/governor; do
-    [ -f "$mg" ] && echo performance > "$mg" 2>/dev/null || true
-done
 for mf in /sys/class/devfreq/*.mali/min_freq; do
-    [ -f "$mf" ] && echo 812000000 > "$mf" 2>/dev/null || true
+    [ -f "$mf" ] && echo 390000000 > "$mf" 2>/dev/null || true
 done
-echo 1024 > /proc/sys/kernel/sched_util_clamp_min 2>/dev/null || true
+for mf in /sys/class/devfreq/*.mali/max_freq; do
+    [ -f "$mf" ] && echo 880000000 > "$mf" 2>/dev/null || true
+done
+for mg in /sys/class/devfreq/*.mali/governor; do
+    [ -f "$mg" ] && echo simple_ondemand > "$mg" 2>/dev/null || true
+done
+echo 0 > /proc/sys/kernel/sched_util_clamp_min 2>/dev/null || true
 
 # 3.2 Cargar driver táctil Chipone TDDI parcheado
 if [ ! -e /dev/input/event2 ]; then
@@ -343,8 +349,8 @@ if ! pgrep -x NetworkManager >/dev/null 2>&1; then
     /usr/sbin/NetworkManager 2>/dev/null &
 fi
 
-# 11. Subsistema 02: Batería, Cargador Sub-PMIC MT6375, Telemetría ADC/OCV y Proveedor UPower
-for bm in mt635x_auxadc charger_class mt6375-charger mt6358_battery; do
+# 11. Subsistema 02: Batería, RTC NVMem (desbloquea mt6358-gauge), Cargador MT6375 y Proveedor UPower
+for bm in rtc-mt6397 mt635x_auxadc charger_class mt6375-charger mt6358_battery; do
     modprobe "$bm" 2>/dev/null || insmod "/lib/modules/5.10.185-android12-9-gcc7d44e69095-dirty/$bm.ko" 2>/dev/null || true
 done
 if [ -f /usr/bin/upower_battery_provider.py ] && ! pgrep -f upower_battery_provider.py >/dev/null 2>&1; then

@@ -47,8 +47,31 @@
 
 ---
 
-## 4. Archivos en este Directorio
-- `tablet_battery_daemon.py`: Demonio en producción con audio y bind mount.
+## 4. Evolución v5: Ingeniería Inversa REA/Ghidra, Coulomb Counting Real (8080 mAh) y Salud de Celda
+
+### Diagnóstico de Ingeniería Inversa (`mt6358_battery.ko` + `libfgauge_gm30.so` + DTS)
+Mediante análisis con **REA + Ghidra 12.2** sobre `mt6358_battery.ko`, `libfgauge_gm30.so` (extraído de `vendor_a.img`) y el perfil `battery0_profile_t1` del Device Tree (`vendor_boot_part_0.dts`):
+- **Capacidad oficial y parámetros de fábrica:** Celda de **`8080.0 mAh`** (`0x13ba0` en DTS, `30.70 Wh` @ 3.8 V nominal), resistencia shunt `R_FG_VALUE = 5 mΩ`, resistencia de pistas/medidor `FG_METER_RESISTANCE = 70 mΩ` y `CAR_TUNE_VALUE = 98`.
+- **Registros hardware PMIC FGADC (`10026000.pwrap`):**
+  - `coulomb_get` escribe `1` en `0xd0a` y lee el acumulador de 20 bits en `0xd14`/`0xd16` (factor `0x1a7db = 108507`, unidades finales de `0.1 mAh`).
+  - `battery_current_get` (`0xd8a`) y `psy_gauge_get_property` (`0xd88`) leen la corriente bidireccional con factor `0x5d21e = 381470 / 100000` (unidades de `0.1 mA`).
+  - `libfgauge_gm30.so` (`fg_update_c_dod`) no estima el SOC continuo por voltaje instantáneo: parte de un ancla OCV compensada (`fg_compensate_battery_voltage`, sumando `R_bat + 70 mΩ + 5 mΩ`) e integra coulombios reales (`car * 10000 / quse_tb1`).
+- **Causa raíz de la caída aparente ≥ 1 %/min:**
+  1. `mt6358-gauge` quedaba bloqueado en `/sys/kernel/debug/devices_deferred` esperando a `supplier:platform:mt6358-rtc` (`nvmem-cells`) al no estar cargado `rtc-mt6397.ko`.
+  2. Sin `FG_Battery_CurrentConsumption`, `upower_battery_provider.py` usaba el fallback fijo `450 mA` en descarga (compensando solo `38.25 mV` frente a `140–320 mV` de caída IR real bajo reproducción de video) junto con un limitador de rampa de `1%` cada `>= 30 s`, provocando una caída visual sostenida de ~1 %/min aunque la celda sana (`~66–78 mΩ` medidos frente a `81–91 mΩ` nominales) solo consuma ~0.28–0.41 %/min reales.
+  3. Adicionalmente, CPU (`performance` + `uclamp_min=1024`), GPU Mali (`fix_target_opp_index=15` a 812 MHz) y bus DRAM (`mtk-dvfsrc-devfreq` a 4.266 GHz) estaban clavados al máximo con pantalla encendida.
+
+### Solución Implementada en Producción (`upower_battery_provider.py` v5 + `start_phosh.sh`)
+- **Desbloqueo de `mt6358-gauge`:** carga automática de `rtc-mt6397` antes de `mt6358_battery` en `ensure_charger_modules()` y `start_phosh.sh` (manteniendo `FG_daemon_disable=0`).
+- **Perfil oficial `OCV_PROFILE_T1` (8080 mAh / 30.70 Wh):** tabla de 100 puntos `(OCV_mv10, SoC%, R_bat_mohm10)` extraída de `battery0_profile_t1` con `R_METER_OHM = 0.070 Ω`.
+- **Seguimiento por Coulomb Counting Hardware:** `read_coulomb_mah()` (`coulomb_get`) + `read_signed_ibat_ma()` (`battery_current_get`) con persistencia en `/var/lib/upower_fg_state.json`, eliminando caídas falsas por sag de voltaje y reportando `Energy`, `EnergyRate` y `TimeToEmpty`/`TimeToFull` con corriente real.
+- **Escalado dinámico de energía (junto con `tablet_power_daemon.py`):** CPU en `schedutil` (`sched_util_clamp_min=0`), GPU Mali en `simple_ondemand` (`390–880 MHz`, `fix_target_opp_index=-1`) y `mtk-dvfsrc-devfreq` en `simple_ondemand`.
+
+---
+
+## 5. Archivos en este Directorio
+- `upower_battery_provider.py`: Proveedor D-Bus maestro de `org.freedesktop.UPower` con Coulomb Counting real (`mtk-gauge`), perfil 8080 mAh y carga MT6375.
+- `tablet_battery_daemon.py`: Demonio anterior con audio y bind mount.
 - `battery_daemon.c` & `battery_table.h`: Implementación en C de alto rendimiento sin sobrecarga.
 - `battery_daemon`: Binario precompilado aarch64.
 - `Makefile`: Script para compilar el binario C.
@@ -56,7 +79,7 @@
 
 ---
 
-## 5. Restauración Rápida
+## 6. Restauración Rápida
 ```bash
 sudo /home/danilo/Documentos/TABLET/FUNCIONALIDADES_FINALES/subsistemas/02_bateria_energia/install_battery.sh
 ```

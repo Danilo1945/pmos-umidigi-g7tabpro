@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Proveedor Maestro UPower D-Bus y Gestor de Carga Rápida (MT6375 + MT6366)
-# UMIDIGI G7 Tab Pro (TG2403GBA / MediaTek Helio G99 MT6789 - Celda 7500 mAh)
+# UMIDIGI G7 Tab Pro (TG2403GBA / MediaTek Helio G99 MT6789 - Celda 8080 mAh)
 # ==============================================================================
-import dbus, dbus.service, dbus.mainloop.glib, glob, sys, time, os, subprocess, signal
+import dbus, dbus.service, dbus.mainloop.glib, glob, json, sys, time, os, subprocess, signal
 from gi.repository import GLib
 
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -15,40 +15,57 @@ PROPS_IFACE = 'org.freedesktop.DBus.Properties'
 INTRO_IFACE = 'org.freedesktop.DBus.Introspectable'
 
 CHG_DIR = '/sys/class/power_supply/11017000.i2c:mt6375@34:chg'
-PATH_INIT = '/sys/class/power_supply/battery/init_done'
-PATH_UI_SOC = '/sys/devices/platform/soc/10026000.pwrap/10026000.pwrap:mt6366/mt6358-gauge/UI_SOC'
-PATH_FG_CURRENT = '/sys/devices/platform/soc/10026000.pwrap/10026000.pwrap:mt6366/mt6358-gauge/FG_Battery_CurrentConsumption'
+GAUGE_DEV_DIR = '/sys/devices/platform/soc/10026000.pwrap/10026000.pwrap:mt6366/mt6358-gauge'
+GAUGE_PSY_DIR = '/sys/class/power_supply/mtk-gauge'
+BAT_PSY_DIR = '/sys/class/power_supply/battery'
+PATH_INIT = f'{BAT_PSY_DIR}/init_done'
+PATH_UI_SOC = f'{GAUGE_DEV_DIR}/UI_SOC'
+PATH_FG_CURRENT = f'{GAUGE_DEV_DIR}/FG_Battery_CurrentConsumption'
+PATH_FG_CUR_GET = f'{GAUGE_PSY_DIR}/battery_current_get'
+PATH_FG_COULOMB = f'{GAUGE_PSY_DIR}/coulomb_get'
+PATH_FG_VBAT = f'{GAUGE_PSY_DIR}/bat_vol_get'
+STATE_FILE = '/var/lib/upower_fg_state.json'
+
+Q_MAX_MAH = 8080.0
+ENERGY_FULL_WH = 30.70  # 8080 mAh * 3.8 V nominal
+R_METER_OHM = 0.070     # FG_METER_RESISTANCE = 70 mOhm en DTS oficial
 
 SOUND_PLUG = '/usr/share/sounds/oxygen/stereo/power-plug.ogg'
 SOUND_UNPLUG = '/usr/share/sounds/oxygen/stereo/power-unplug.ogg'
 
-# Tabla OCV oficial de 100 puntos (mV * 10, SoC %) para la celda Li-Po de 7500 mAh
-OCV_TABLE_MV10 = [
-    (43712, 100), (43586, 99), (43473, 98), (43362, 97), (43254, 96),
-    (43140, 95),  (43029, 94), (42912, 93), (42798, 92), (42682, 91),
-    (42567, 90),  (42450, 89), (42337, 88), (42222, 87), (42106, 86),
-    (41991, 85),  (41876, 84), (41765, 83), (41650, 82), (41536, 81),
-    (41425, 80),  (41317, 79), (41212, 78), (41108, 77), (41006, 76),
-    (40908, 75),  (40810, 74), (40713, 73), (40616, 72), (40520, 71),
-    (40422, 70),  (40324, 69), (40224, 68), (40124, 67), (40023, 66),
-    (39922, 65),  (39820, 64), (39719, 63), (39618, 62), (39517, 61),
-    (39417, 60),  (39317, 59), (39218, 58), (39119, 57), (39020, 56),
-    (38923, 55),  (38827, 54), (38732, 53), (38637, 52), (38544, 51),
-    (38452, 50),  (38361, 49), (38271, 48), (38183, 47), (38096, 46),
-    (38010, 45),  (37926, 44), (37843, 43), (37762, 42), (37682, 41),
-    (37604, 40),  (37527, 39), (37452, 38), (37378, 37), (37306, 36),
-    (37236, 35),  (37167, 34), (37100, 33), (37035, 32), (36972, 31),
-    (36911, 30),  (36852, 29), (36795, 28), (36739, 27), (36686, 26),
-    (36635, 25),  (36585, 24), (36537, 23), (36490, 22), (36444, 21),
-    (36399, 20),  (36354, 19), (36308, 18), (36260, 17), (36209, 16),
-    (36153, 15),  (36090, 14), (36017, 13), (35930, 12), (35824, 11),
-    (35692, 10),  (35522, 9),  (35300, 8),  (35002, 7),  (34586, 6),
-    (33990, 5),   (33100, 4),  (32000, 3),  (31000, 2),  (30000, 1)
+# Tabla oficial de 100 puntos extraida de battery0_profile_t1 (25C, 8080 mAh) en vendor_boot DTS:
+# (OCV en mV*10, SoC %, R_bat en mOhm*10)
+OCV_PROFILE_T1 = [
+    (43829, 100.0, 880), (43663, 99.0, 886), (43533, 98.0, 890), (43413, 97.0, 891), (43296, 96.0, 888),
+    (43178, 95.0, 884), (43061, 94.0, 883), (42943, 93.0, 886), (42826, 92.0, 887), (42709, 91.0, 889),
+    (42592, 90.0, 890), (42474, 89.0, 891), (42357, 88.0, 894), (42241, 87.0, 893), (42125, 86.0, 888),
+    (42010, 85.0, 893), (41896, 84.0, 900), (41782, 83.0, 900), (41669, 82.0, 904), (41556, 81.0, 905),
+    (41444, 80.0, 907), (41333, 79.0, 910), (41222, 78.0, 913), (41113, 77.0, 915), (41005, 76.0, 919),
+    (40898, 75.0, 924), (40796, 74.0, 932), (40700, 73.0, 940), (40605, 72.0, 945), (40500, 71.0, 955),
+    (40389, 70.0, 967), (40278, 69.0, 972), (40169, 68.0, 973), (40065, 67.0, 971), (39965, 66.0, 967),
+    (39868, 65.0, 964), (39773, 64.0, 960), (39681, 63.0, 957), (39590, 62.0, 953), (39490, 61.0, 943),
+    (39383, 60.0, 926), (39270, 59.0, 906), (39159, 58.0, 886), (39058, 57.0, 872), (38967, 56.0, 862),
+    (38885, 55.0, 857), (38811, 54.0, 854), (38742, 53.0, 855), (38679, 52.0, 854), (38618, 51.0, 854),
+    (38559, 50.0, 854), (38504, 49.0, 855), (38451, 48.0, 859), (38401, 47.0, 860), (38352, 46.0, 861),
+    (38304, 45.0, 861), (38259, 44.0, 863), (38215, 43.0, 865), (38173, 42.0, 866), (38133, 41.0, 866),
+    (38093, 40.0, 867), (38054, 39.0, 868), (38017, 38.0, 870), (37979, 37.0, 871), (37944, 36.0, 873),
+    (37908, 35.0, 875), (37873, 34.0, 877), (37838, 33.0, 877), (37802, 32.0, 876), (37766, 31.0, 875),
+    (37729, 30.0, 873), (37692, 29.0, 872), (37654, 28.0, 870), (37616, 27.0, 868), (37577, 26.0, 866),
+    (37537, 25.0, 865), (37498, 24.0, 865), (37462, 23.0, 866), (37427, 22.0, 868), (37391, 21.0, 872),
+    (37348, 20.0, 875), (37294, 19.0, 877), (37235, 18.0, 878), (37176, 17.0, 882), (37118, 16.0, 888),
+    (37048, 15.0, 892), (36969, 14.0, 890), (36918, 13.0, 892), (36893, 12.0, 898), (36877, 11.0, 908),
+    (36859, 10.0, 922), (36834, 9.0, 939),  (36790, 8.0, 961),  (36672, 7.0, 979),  (36364, 6.0, 969),
+    (35880, 5.0, 981),  (35226, 4.0, 1014), (34285, 3.0, 1068), (32622, 2.0, 1215), (31794, 1.0, 1180),
 ]
 
 _smoothed_soc = None
 _displayed_soc = None
 _last_soc_step_ts = 0.0
+_q_anchor_mah = None
+_car_anchor_mah = None
+_last_car_mah = None
+_idle_since_ts = None
+_last_state_save_ts = 0.0
 _vbat_window = []
 _tick_counter = 0
 _last_charging = None
@@ -95,17 +112,22 @@ def find_iio_auxadc():
 
 def calc_soc_mv(v_mv):
     vocv_mv10 = int(round(v_mv * 10.0))
-    if vocv_mv10 >= OCV_TABLE_MV10[0][0]:
+    if vocv_mv10 >= OCV_PROFILE_T1[0][0]:
         return 100.0
-    if vocv_mv10 <= OCV_TABLE_MV10[-1][0]:
+    if vocv_mv10 <= OCV_PROFILE_T1[-1][0]:
         return 1.0
-    for i in range(len(OCV_TABLE_MV10) - 1):
-        v_high, s_high = OCV_TABLE_MV10[i]
-        v_low, s_low = OCV_TABLE_MV10[i + 1]
+    for i in range(len(OCV_PROFILE_T1) - 1):
+        v_high, s_high, _ = OCV_PROFILE_T1[i]
+        v_low, s_low, _ = OCV_PROFILE_T1[i + 1]
         if v_low <= vocv_mv10 <= v_high:
             frac = (vocv_mv10 - v_low) / float(v_high - v_low) if v_high != v_low else 0.0
             return s_low + frac * (s_high - s_low)
     return 50.0
+
+def lookup_rbat_ohm(soc_hint):
+    """Obtiene la resistencia interna de celda (Ohm) para el SoC dado desde battery0_profile_t1."""
+    idx = max(0, min(len(OCV_PROFILE_T1) - 1, int(round(100.0 - soc_hint))))
+    return OCV_PROFILE_T1[idx][2] / 10000.0
 
 def play_plug_sound(charging):
     snd = SOUND_PLUG if charging else SOUND_UNPLUG
@@ -114,10 +136,10 @@ def play_plug_sound(charging):
         subprocess.Popen(cmd, shell=True)
 
 def ensure_charger_modules():
-    if os.path.exists(CHG_DIR):
+    if os.path.exists(CHG_DIR) and os.path.exists(PATH_FG_COULOMB):
         return
     krel = '5.10.185-android12-9-gcc7d44e69095-dirty'
-    for mod in ['mt635x_auxadc', 'mt6375-auxadc', 'charger_class', 'mt6375-charger', 'mt6358_battery']:
+    for mod in ['rtc-mt6397', 'mt635x_auxadc', 'mt6375-auxadc', 'charger_class', 'mt6375-charger', 'mt6358_battery']:
         subprocess.call(['modprobe', mod], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for prefix in ['', '/sysroot']:
             ko_path = f'{prefix}/lib/modules/{krel}/{mod}.ko'
@@ -145,22 +167,61 @@ def read_vbus_mv():
         return int(int(vcdt) * 9.4)
     return 0
 
-def read_ibat_ma(charging):
-    iio_mt6375 = find_iio_mt6375()
-    # 1. Corriente de carga entrante medida por el ADC del MT6375 (escala = 2.5 mA)
-    if charging:
-        raw = read_val(f'{iio_mt6375}/in_current6_raw')
-        if raw and raw.lstrip('-').isdigit():
-            val = int(int(raw) * 2.5)
-            if val > 0:
-                return val
-    # 2. Lectura del Fuel Gauge MT6358/MT6366 (en uA)
+def read_signed_ibat_ma(charging):
+    """Devuelve corriente real de batería en mA con signo (+ carga, - descarga) y bandera has_hw."""
+    # 1. Fuel Gauge PMIC MT6358/MT6366: battery_current_get (unidades de 0.1 mA, con signo)
+    raw_fg = read_val(PATH_FG_CUR_GET)
+    if raw_fg and raw_fg.lstrip('-').isdigit():
+        return int(raw_fg) / 10.0, True
+
+    # 2. Atributo sysfs FG_Battery_CurrentConsumption (unidades de uA / 0.1 mA*1000)
     fg_raw = read_val(PATH_FG_CURRENT)
     if fg_raw and fg_raw.lstrip('-').isdigit():
-        fg_ma = abs(int(fg_raw)) // 1000
-        if 10 <= fg_ma <= 4000:
-            return fg_ma
-    return 0 if charging else 450
+        return int(fg_raw) / 1000.0, True
+
+    # 3. Alternativa en carga: ADC del Sub-PMIC MT6375 (escala = 2.5 mA)
+    if charging:
+        iio_mt6375 = find_iio_mt6375()
+        raw = read_val(f'{iio_mt6375}/in_current6_raw')
+        if raw and raw.lstrip('-').isdigit():
+            val = int(raw) * 2.5
+            if val > 0:
+                return float(val), True
+
+    return (0.0 if charging else -450.0), False
+
+def read_coulomb_mah():
+    """Lee el acumulador hardware de coulombios FGADC (coulomb_get en 0.1 mAh -> mAh)."""
+    raw = read_val(PATH_FG_COULOMB)
+    if raw and raw.lstrip('-').isdigit():
+        return int(raw) / 10.0
+    return None
+
+def load_fg_state(current_car_mah):
+    try:
+        if os.path.exists(STATE_FILE):
+            with open(STATE_FILE, 'r') as f:
+                st = json.load(f)
+            age = time.time() - float(st.get('ts', 0))
+            saved_car = float(st.get('car_mah', 0))
+            saved_q = float(st.get('q_mah', 0))
+            if 0 <= age <= 1800 and abs(current_car_mah - saved_car) <= 600.0 and 80.0 <= saved_q <= Q_MAX_MAH:
+                return saved_q, saved_car
+    except Exception:
+        pass
+    return None, None
+
+def save_fg_state(q_mah, car_mah):
+    global _last_state_save_ts
+    now = time.time()
+    if now - _last_state_save_ts < 15.0:
+        return
+    _last_state_save_ts = now
+    try:
+        with open(STATE_FILE, 'w') as f:
+            json.dump({'ts': now, 'q_mah': round(q_mah, 2), 'car_mah': round(car_mah, 2)}, f)
+    except Exception:
+        pass
 
 def manage_hardware_charging():
     global _tick_counter, _last_charging
@@ -254,62 +315,114 @@ def read_vbat_mv():
 
 def compute_telemetry(charging):
     global _smoothed_soc, _displayed_soc, _last_soc_step_ts
+    global _q_anchor_mah, _car_anchor_mah, _last_car_mah, _idle_since_ts
+
     v_mv = read_vbat_mv()
     if v_mv is None:
         v_mv = 3850
 
-    ibat_ma = read_ibat_ma(charging)
+    ibat_signed_ma, has_hw_cur = read_signed_ibat_ma(charging)
+    ibat_abs_ma = abs(ibat_signed_ma)
     chg_status = (read_val(f'{CHG_DIR}/status') or '').lower() if os.path.exists(CHG_DIR) else ''
-    is_full_hw = charging and (v_mv >= 4320) and ('full' in chg_status or ibat_ma < 180)
+    is_full_hw = charging and (v_mv >= 4340) and ('full' in chg_status or (has_hw_cur and ibat_signed_ma < 180.0))
 
-    # Compensación bidireccional de resistencia interna (R_cell ~ 85 mOhm, R_chg_path ~ 120 mOhm)
+    # Estimación OCV con compensación IR completa (R_bat del perfil + R_meter 70 mOhm)
+    approx_soc = calc_soc_mv(float(v_mv))
+    r_bat_ohm = lookup_rbat_ohm(approx_soc)
     if is_full_hw:
-        v_ocv = max(float(v_mv), 4371.2)
-    elif charging and ibat_ma > 20:
-        v_ocv = max(3000.0, float(v_mv) - (ibat_ma * 0.120))
-    elif not charging:
-        load_ma = min(1500, max(250, ibat_ma))
-        v_ocv = min(4371.2, float(v_mv) + (load_ma * 0.085))
+        v_ocv = max(float(v_mv), 4382.9)
+    elif ibat_signed_ma > 20.0:
+        v_ocv = max(3179.4, float(v_mv) - (ibat_signed_ma * 0.120))
+    elif ibat_signed_ma < -20.0:
+        r_total = r_bat_ohm + R_METER_OHM
+        v_ocv = min(4382.9, float(v_mv) + (ibat_abs_ma * r_total))
     else:
         v_ocv = float(v_mv)
 
-    raw_soc = calc_soc_mv(v_ocv)
+    ocv_soc = calc_soc_mv(v_ocv)
     now = time.time()
+    car_mah = read_coulomb_mah()
+
+    if car_mah is not None:
+        if _q_anchor_mah is None or _car_anchor_mah is None:
+            saved_q, saved_car = load_fg_state(car_mah)
+            if saved_q is not None:
+                _q_anchor_mah = saved_q
+                _car_anchor_mah = saved_car
+            else:
+                _q_anchor_mah = (ocv_soc / 100.0) * Q_MAX_MAH
+                _car_anchor_mah = car_mah
+        elif _last_car_mah is not None and abs(car_mah - _last_car_mah) > 300.0:
+            # Si el contador hardware FGADC se resetea o salta por reinicio de driver, reanclar sin salto en UI
+            cur_q = max(80.0, min(Q_MAX_MAH, (_smoothed_soc / 100.0) * Q_MAX_MAH)) if _smoothed_soc is not None else (ocv_soc / 100.0) * Q_MAX_MAH
+            _q_anchor_mah = cur_q
+            _car_anchor_mah = car_mah
+
+        _last_car_mah = car_mah
+        q_now_mah = max(80.0, min(Q_MAX_MAH, _q_anchor_mah + (car_mah - _car_anchor_mah)))
+        raw_soc = (q_now_mah / Q_MAX_MAH) * 100.0
+
+        # Calibración en carga completa real
+        if is_full_hw:
+            _q_anchor_mah = Q_MAX_MAH
+            _car_anchor_mah = car_mah
+            raw_soc = 100.0
+        else:
+            # Solo recalibrar ancla suavemente si está en reposo estable (sin sag de carga alta) y diverge > 5%
+            if has_hw_cur and ibat_abs_ma < 420.0:
+                if _idle_since_ts is None:
+                    _idle_since_ts = now
+                elif (now - _idle_since_ts) >= 20.0 and abs(ocv_soc - raw_soc) > 5.0:
+                    target_q = (ocv_soc / 100.0) * Q_MAX_MAH
+                    q_now_mah = q_now_mah + 0.25 * (target_q - q_now_mah)
+                    _q_anchor_mah = q_now_mah
+                    _car_anchor_mah = car_mah
+                    raw_soc = (q_now_mah / Q_MAX_MAH) * 100.0
+                    _idle_since_ts = now
+            else:
+                _idle_since_ts = None
+
+            # Protección crítica de corte por bajo voltaje real (con corriente real compensada)
+            if v_ocv < 3420.0 and raw_soc > 6.0:
+                raw_soc = max(1.0, ocv_soc)
+                _q_anchor_mah = (raw_soc / 100.0) * Q_MAX_MAH
+                _car_anchor_mah = car_mah
+
+        save_fg_state(q_now_mah, car_mah)
+    else:
+        raw_soc = ocv_soc
 
     if _smoothed_soc is None or _displayed_soc is None:
         _smoothed_soc = float(raw_soc)
         _displayed_soc = max(1, min(100, int(_smoothed_soc + 0.5)))
         _last_soc_step_ts = now
     else:
-        # Filtro exponencial suave (constante de tiempo ~ 35s con tick de 3s)
-        _smoothed_soc = 0.08 * float(raw_soc) + 0.92 * _smoothed_soc
+        alpha = 0.25 if car_mah is not None else 0.08
+        _smoothed_soc = alpha * float(raw_soc) + (1.0 - alpha) * _smoothed_soc
         diff = _smoothed_soc - float(_displayed_soc)
 
-        # Banda muerta de histéresis (+/- 0.85%) + filtro monotónico + limitador de rampa (1% cada >= 30s)
-        if (now - _last_soc_step_ts) >= 30.0:
+        if (now - _last_soc_step_ts) >= 20.0:
             if charging:
                 if is_full_hw and _displayed_soc < 100:
                     _displayed_soc += 1
                     _last_soc_step_ts = now
-                elif diff >= 0.85 and _displayed_soc < 100:
+                elif diff >= 0.75 and _displayed_soc < 100:
                     _displayed_soc += 1
                     _last_soc_step_ts = now
-                elif diff <= -2.2 and _displayed_soc > 1:
-                    # Solo baja cargando si hay descarga neta sostenida (>2.2% por debajo)
+                elif diff <= -1.5 and _displayed_soc > 1:
                     _displayed_soc -= 1
                     _last_soc_step_ts = now
             else:
-                # En descarga: estrictamente monotónico decreciente (no sube salvo salto real > 6%)
-                if diff <= -0.85 and _displayed_soc > 1:
+                if diff <= -0.75 and _displayed_soc > 1:
                     _displayed_soc -= 1
                     _last_soc_step_ts = now
-                elif diff >= 6.0:
+                elif diff >= 3.0:
                     _displayed_soc = max(1, min(100, int(_smoothed_soc + 0.5)))
                     _last_soc_step_ts = now
 
     soc = _displayed_soc
     write_val(PATH_UI_SOC, soc)
-    return soc, v_mv / 1000.0, ibat_ma, is_full_hw
+    return soc, v_mv / 1000.0, ibat_signed_ma, is_full_hw
 
 def build_shared_properties(force=False):
     global _shared_props, _last_telemetry_ts
@@ -319,11 +432,12 @@ def build_shared_properties(force=False):
 
     _last_telemetry_ts = now_f
     charging = manage_hardware_charging()
-    soc, volts, ibat_ma, is_full_hw = compute_telemetry(charging)
+    soc, volts, ibat_signed_ma, is_full_hw = compute_telemetry(charging)
+    ibat_abs_ma = abs(ibat_signed_ma)
 
     # Estado UPower: 1=Charging, 2=Discharging, 4=Fully charged
-    if charging:
-        state = 4 if (is_full_hw or (soc >= 99 and ibat_ma < 180)) else 1
+    if charging and ibat_signed_ma >= -50.0:
+        state = 4 if (is_full_hw or (soc >= 99 and ibat_abs_ma < 180.0)) else 1
         icon_suffix = '-charging-symbolic' if state == 1 else '-charged-symbolic'
     else:
         state = 2
@@ -342,13 +456,15 @@ def build_shared_properties(force=False):
 
     icon_name = f'battery-{level_str}{icon_suffix}'
     now = int(now_f)
-    energy_full = 28.5  # 7500 mAh * 3.8V = 28.5 Wh
+    energy_full = ENERGY_FULL_WH
     energy_now = round((soc / 100.0) * energy_full, 2)
-    if charging:
-        eff_ma = max(100, ibat_ma) if state == 1 else 0
+    if state == 1:
+        eff_ma = max(50.0, ibat_abs_ma)
         energy_rate = round((eff_ma * volts) / 1000.0, 2)
+    elif state == 4:
+        energy_rate = 0.0
     else:
-        eff_ma = max(250, ibat_ma)
+        eff_ma = max(100.0, ibat_abs_ma)
         energy_rate = round((eff_ma * volts) / 1000.0, 2)
 
     time_to_empty = 0

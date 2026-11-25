@@ -185,18 +185,17 @@ def set_cpu_and_gpu_power(active=True):
             except Exception:
                 pass
 
-        # 2. Gobernador dinámico inteligente schedutil con impulso de capacidad uclamp para fluidez instantánea
-        # 2. Gobernador performance en ambos clusters (2.0 GHz A55 / 2.2 GHz A76) mientras la pantalla está activa
+        # 2. Gobernador dinámico eficiente schedutil (escala 500 MHz - 2.2 GHz bajo demanda real)
         for g in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
             try:
                 with open(g, "w") as f:
-                    f.write("performance\n")
+                    f.write("schedutil\n")
             except Exception:
                 pass
         try:
             if os.path.exists("/proc/sys/kernel/sched_util_clamp_min"):
                 with open("/proc/sys/kernel/sched_util_clamp_min", "w") as f:
-                    f.write("1024\n")
+                    f.write("0\n")
         except Exception:
             pass
 
@@ -213,23 +212,26 @@ def set_cpu_and_gpu_power(active=True):
                 except Exception:
                     pass
 
-        # 3. Escalado de alto rendimiento de GPU ARM Mali-G57 MC2 (desbloquear THERMAL_AP falso y fijar OPP 15 = 812 MHz)
+        # 3. Escalado dinámico DVFS de GPU ARM Mali-G57 MC2 (390 - 880 MHz) y bus DRAM LPDDR4X (DVFSRC)
         try:
             if os.path.exists("/proc/gpufreqv2/limit_table"):
                 with open("/proc/gpufreqv2/limit_table", "w") as f:
                     f.write("switch 2 0 0\n")  # Desactivar falso techo THERMAL_AP (OPP 37) cuando las zonas térmicas no están pobladas
             if os.path.exists("/proc/gpufreqv2/fix_target_opp_index"):
                 with open("/proc/gpufreqv2/fix_target_opp_index", "w") as f:
-                    f.write("15\n")  # Fijar OPP 15 (812 MHz) mientras la pantalla está activa
-            for mf in glob.glob("/sys/class/devfreq/*mali/max_freq"):
-                with open(mf, "w") as f:
-                    f.write("812000000\n")
+                    f.write("-1\n")  # Habilitar DVFS dinámico en lugar de clavar 812 MHz fijos
             for mf in glob.glob("/sys/class/devfreq/*mali/min_freq"):
                 with open(mf, "w") as f:
-                    f.write("812000000\n")
+                    f.write("390000000\n")
+            for mf in glob.glob("/sys/class/devfreq/*mali/max_freq"):
+                with open(mf, "w") as f:
+                    f.write("880000000\n")
             for mg in glob.glob("/sys/class/devfreq/*mali/governor"):
                 with open(mg, "w") as f:
-                    f.write("performance\n")
+                    f.write("simple_ondemand\n")
+            for dg in glob.glob("/sys/class/devfreq/*dvfsrc*/governor"):
+                with open(dg, "w") as f:
+                    f.write("simple_ondemand\n")
         except Exception:
             pass
     else:
@@ -269,19 +271,22 @@ def set_cpu_and_gpu_power(active=True):
             except Exception:
                 pass
 
-        # 3. Fijar GPU Mali a frecuencia mínima (390 MHz)
+        # 3. Fijar GPU Mali y bus DRAM DVFSRC a frecuencia mínima en standby
         try:
             if os.path.exists("/proc/gpufreqv2/fix_target_opp_index"):
                 with open("/proc/gpufreqv2/fix_target_opp_index", "w") as f:
                     f.write("37\n")
-            for mf in glob.glob("/sys/class/devfreq/*mali/max_freq"):
+            for mf in glob.glob("/sys/class/devfreq/*mali/min_freq"):
                 with open(mf, "w") as f:
                     f.write("390000000\n")
-            for mf in glob.glob("/sys/class/devfreq/*mali/min_freq"):
+            for mf in glob.glob("/sys/class/devfreq/*mali/max_freq"):
                 with open(mf, "w") as f:
                     f.write("390000000\n")
             for mg in glob.glob("/sys/class/devfreq/*mali/governor"):
                 with open(mg, "w") as f:
+                    f.write("powersave\n")
+            for dg in glob.glob("/sys/class/devfreq/*dvfsrc*/governor"):
+                with open(dg, "w") as f:
                     f.write("powersave\n")
         except Exception:
             pass
@@ -1203,9 +1208,10 @@ def ensure_cpuinfo_model_name():
         print(f"[-] Aviso en ensure_cpuinfo_model_name: {e}", flush=True)
 
 def ensure_block_devices_for_udisks():
-    """Notifica a udev los dispositivos de bloque (UFS sdc y loop0p2) para que UDisks2 y GNOME Settings muestren la Capacidad del Disco."""
+    """Notifica a udev el dispositivo SCSI padre y bloques (UFS sdc y loop0p2) para que UDisks2 y GNOME Settings muestren la Capacidad del Disco."""
     try:
         for b in [
+            "/sys/class/block/sdc/device",
             "/sys/class/block/sdc",
             "/sys/class/block/sdc61",
             "/sys/class/block/loop0",
@@ -1216,6 +1222,8 @@ def ensure_block_devices_for_udisks():
             if os.path.exists(uev):
                 with open(uev, "w") as f:
                     f.write("change\n")
+        time.sleep(0.3)
+        subprocess.call("killall -9 udisksd 2>/dev/null || true", shell=True)
     except Exception:
         pass
 

@@ -50,6 +50,11 @@
      - Al tocar "Suspender" en la pantalla táctil, Phosh invoca `login1.Manager.Suspend()`, ejecutando el mismo ciclo de reposo profundo.
    - **Rotación y Sensores (`net.hadess.SensorProxy`)**:
      - Expone interfaz de orientación para que el widget de rotación de la barra superior de Phosh conmute entre Portrait (180°) y Landscape (90°/270°).
+   - **Escalado Dinámico CPU/GPU/DRAM y Botones de Volumen (`mtk-kpd`)**:
+     - Con pantalla activa se utiliza CPU `schedutil` (`sched_util_clamp_min=0`), GPU Mali `simple_ondemand` (`390–880 MHz`, `fix_target_opp_index=-1`) y bus DRAM `mtk-dvfsrc-devfreq` en `simple_ondemand`.
+     - Se mantienen deshabilitados los estados profundos de `cpuidle` (`state3..state6`) únicamente mientras la pantalla está encendida para evitar que el SoC apague relojes/bus de `10010000.kp` y pierda pulsaciones de volumen cuando no hay audio activo; en reposo profundo se rehabilitan (`0`) junto con `powersave`.
+   - **Detección de Capacidad de Disco en GNOME Settings (`UDisks2`)**:
+     - `ensure_block_devices_for_udisks()` emite `change` en `uevent` de `/sys/class/block/sdc/device` antes de `sdc`, `sdc61` y `loop0*`, y reinicia `udisksd` para exponer el disco UFS (~255.9 GB / raíz ~241.0 GB) en *Sistema -> Acerca de*.
    - **Credenciales del Sistema**:
      - Contraseña unificada para `danilo` y `root`: **`1234`**.
 

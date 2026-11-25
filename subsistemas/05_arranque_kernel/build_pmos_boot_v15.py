@@ -1080,12 +1080,12 @@ for m in \
 done
 
 
-# Activar modo de máximo rendimiento para CPU Cortex-A76 (2.20 GHz) y bus DRAM LPDDR4X (4.26 GHz)
+# Escalado dinámico eficiente para CPU (schedutil) y bus DRAM LPDDR4X (simple_ondemand)
 for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    [ -f "$g" ] && echo performance > "$g" 2>/dev/null || true
+    [ -f "$g" ] && echo schedutil > "$g" 2>/dev/null || true
 done
 for g in /sys/class/devfreq/*dvfsrc*/governor; do
-    [ -f "$g" ] && echo performance > "$g" 2>/dev/null || true
+    [ -f "$g" ] && echo simple_ondemand > "$g" 2>/dev/null || true
 done
 
 # Inyección automática de firmware Chipone TDDI si el hardware aún no lo tiene en flash
