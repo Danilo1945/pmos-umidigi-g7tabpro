@@ -19,6 +19,8 @@ signal.signal(signal.SIGHUP, signal.SIG_IGN)
 EVENT_FORMAT = 'llHHI'
 EVENT_SIZE = struct.calcsize(EVENT_FORMAT)
 EV_KEY = 1
+EV_REL = 2
+EV_ABS = 3
 
 KEY_VOLUMEDOWN = 114
 KEY_VOLUMEUP   = 115
@@ -33,6 +35,19 @@ is_screen_on = True
 saved_backlight_level = 35
 last_power_press_time = 0.0
 touch_grab_fds = []
+
+# Control de inactividad (auto-suspensión y atenuación previa)
+last_activity_time = time.monotonic()
+is_dimmed_by_idle = False
+pre_dim_backlight = None
+_idle_lock = threading.Lock()
+_idle_dconf_mtime = 0.0
+_idle_settings_cache = {
+    "batt_timeout": 180,
+    "batt_type": "suspend",
+    "ac_timeout": 600,
+    "ac_type": "suspend",
+}
 
 current_sensor_orientation = "bottom-up"
 sensor_dbus_conn = None
@@ -511,6 +526,7 @@ _power_state_lock = threading.Lock()
 
 def sleep_tablet():
     global is_screen_on, saved_backlight_level, saved_transform, login1_dbus_conn, _bt_was_running, _resume_lock_until, _sleeping_in_kernel
+    global is_dimmed_by_idle, pre_dim_backlight
     if not _power_state_lock.acquire(blocking=False):
         return
     try:
@@ -518,9 +534,15 @@ def sleep_tablet():
             return
         charging_active = is_usb_charger_connected()
         print(f"[*] Bloqueo / Suspensión solicitado (cargador_conectado={charging_active})...", flush=True)
-        cur = get_current_backlight()
-        if cur >= MIN_SAFE_BRIGHTNESS:
-            saved_backlight_level = min(cur, MAX_SAFE_BRIGHTNESS)
+        with _idle_lock:
+            if is_dimmed_by_idle and pre_dim_backlight is not None:
+                saved_backlight_level = max(MIN_SAFE_BRIGHTNESS, min(MAX_SAFE_BRIGHTNESS, pre_dim_backlight))
+            else:
+                cur = get_current_backlight()
+                if cur >= MIN_SAFE_BRIGHTNESS:
+                    saved_backlight_level = min(cur, MAX_SAFE_BRIGHTNESS)
+            is_dimmed_by_idle = False
+            pre_dim_backlight = None
         saved_transform = get_current_transform()
 
         is_screen_on = False
@@ -613,9 +635,14 @@ def _restore_radios_async():
 
 def wake_tablet():
     global is_screen_on, saved_backlight_level, login1_dbus_conn, last_power_press_time
+    global is_dimmed_by_idle, pre_dim_backlight
     print("[*] Despertando tablet: encendiendo cores, phoc, DSI-1, brillo y radios...", flush=True)
     is_screen_on = True
     last_power_press_time = time.time()
+    with _idle_lock:
+        is_dimmed_by_idle = False
+        pre_dim_backlight = None
+    reset_idle_timer(restore_dim=False)
 
     # 1. Encender los 8 núcleos de CPU y habilitar schedutil + GPU Mali dinámica
     set_cpu_and_gpu_power(active=True)
@@ -1227,15 +1254,192 @@ def ensure_block_devices_for_udisks():
     except Exception:
         pass
 
+def reset_idle_timer(restore_dim=True):
+    """Reinicia el contador de inactividad y restaura el brillo si estaba atenuado por aviso."""
+    global last_activity_time, is_dimmed_by_idle, pre_dim_backlight
+    restore_target = None
+    with _idle_lock:
+        last_activity_time = time.monotonic()
+        if restore_dim and is_dimmed_by_idle and is_screen_on:
+            restore_target = pre_dim_backlight if pre_dim_backlight is not None else saved_backlight_level
+            is_dimmed_by_idle = False
+            pre_dim_backlight = None
+    if restore_target is not None:
+        set_backlight_hardware(max(MIN_SAFE_BRIGHTNESS, min(MAX_SAFE_BRIGHTNESS, restore_target)))
+
+def _get_dconf_user_path():
+    for p in ("/sysroot/root/.config/dconf/user", "/root/.config/dconf/user"):
+        if os.path.exists(p):
+            return p
+    return None
+
+def refresh_idle_settings(force=False):
+    """Lee los timeouts de suspensión de GNOME/Phosh solo cuando cambia dconf."""
+    global _idle_dconf_mtime
+    dconf_path = _get_dconf_user_path()
+    mtime = 0.0
+    if dconf_path:
+        try:
+            mtime = os.stat(dconf_path).st_mtime
+        except Exception:
+            pass
+    if not force and mtime == _idle_dconf_mtime and _idle_dconf_mtime != 0.0:
+        return
+
+    schema = "org.gnome.settings-daemon.plugins.power"
+    cmd_body = (
+        f"HOME=/root gsettings get {schema} sleep-inactive-battery-timeout; "
+        f"HOME=/root gsettings get {schema} sleep-inactive-battery-type; "
+        f"HOME=/root gsettings get {schema} sleep-inactive-ac-timeout; "
+        f"HOME=/root gsettings get {schema} sleep-inactive-ac-type"
+    )
+    if os.path.exists("/sysroot/usr/bin/gsettings"):
+        cmd = ["chroot", "/sysroot", "/bin/sh", "-c", cmd_body]
+    else:
+        cmd = ["/bin/sh", "-c", cmd_body]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        if res.returncode == 0:
+            lines = [ln.strip().strip("'") for ln in res.stdout.strip().splitlines() if ln.strip()]
+            if len(lines) >= 4:
+                _idle_settings_cache["batt_timeout"] = int(lines[0])
+                _idle_settings_cache["batt_type"] = lines[1]
+                _idle_settings_cache["ac_timeout"] = int(lines[2])
+                _idle_settings_cache["ac_type"] = lines[3]
+                _idle_dconf_mtime = mtime if mtime else time.time()
+    except Exception:
+        pass
+
+def get_passive_input_fds():
+    """Abre dispositivos de entrada (touch, pen, teclado/ratón BT/USB) sin EVIOCGRAB para detectar actividad."""
+    fds = {}
+    skip_keywords = ("mtk-kpd", "mtk-pmic-keys", "headset", "jack", "sensor", "accel")
+    for ev in sorted(glob.glob('/dev/input/event*')):
+        try:
+            ev_name = os.path.basename(ev)
+            name_file = f"/sys/class/input/{ev_name}/device/name"
+            dname = ""
+            if os.path.exists(name_file):
+                with open(name_file, "r") as f:
+                    dname = f.read().strip().lower()
+            if any(k in dname for k in skip_keywords):
+                continue
+            fd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+            fds[fd] = ev
+        except Exception:
+            pass
+    return fds
+
+def _close_fds(fds):
+    for fd in list(fds.keys()):
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+    fds.clear()
+
+def idle_input_monitor():
+    """Hilo pasivo que detecta actividad del usuario en touch/teclado/ratón y reinicia el timer de inactividad."""
+    fds = {}
+    last_scan = 0.0
+    while True:
+        if not is_screen_on or _sleeping_in_kernel:
+            if fds:
+                _close_fds(fds)
+            time.sleep(0.5)
+            continue
+
+        now = time.monotonic()
+        if not fds or (now - last_scan >= 10.0):
+            _close_fds(fds)
+            fds = get_passive_input_fds()
+            last_scan = now
+
+        if not fds:
+            time.sleep(1.0)
+            continue
+
+        try:
+            r, _, _ = select.select(list(fds.keys()), [], [], 1.0)
+        except Exception:
+            _close_fds(fds)
+            continue
+
+        saw_activity = False
+        for fd in r:
+            try:
+                while True:
+                    raw = os.read(fd, EVENT_SIZE * 32)
+                    if not raw:
+                        break
+                    for offset in range(0, len(raw) - (len(raw) % EVENT_SIZE), EVENT_SIZE):
+                        _, _, etype, _, _ = struct.unpack(EVENT_FORMAT, raw[offset:offset + EVENT_SIZE])
+                        if etype in (EV_KEY, EV_REL, EV_ABS):
+                            saw_activity = True
+                    if len(raw) < EVENT_SIZE * 32:
+                        break
+            except BlockingIOError:
+                pass
+            except Exception:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+                fds.pop(fd, None)
+
+        if saw_activity:
+            reset_idle_timer(restore_dim=True)
+
+def check_idle_timeout():
+    """Evalúa inactividad, atenúa la pantalla 15s antes como aviso y suspende al cumplirse el tiempo."""
+    global is_dimmed_by_idle, pre_dim_backlight, saved_backlight_level
+    if not is_screen_on or _sleeping_in_kernel:
+        return
+
+    refresh_idle_settings()
+    charging = is_usb_charger_connected()
+    if charging:
+        action = _idle_settings_cache.get("ac_type", "suspend")
+        timeout = int(_idle_settings_cache.get("ac_timeout", 600))
+    else:
+        action = _idle_settings_cache.get("batt_type", "suspend")
+        timeout = int(_idle_settings_cache.get("batt_timeout", 180))
+
+    if action != "suspend" or timeout <= 0:
+        if is_dimmed_by_idle:
+            reset_idle_timer(restore_dim=True)
+        return
+
+    with _idle_lock:
+        idle_elapsed = time.monotonic() - last_activity_time
+        dimmed = is_dimmed_by_idle
+
+    dim_lead = 15 if timeout > 20 else max(4, timeout // 3)
+
+    if idle_elapsed >= timeout:
+        print(f"[*] Inactividad detectada ({int(idle_elapsed)}s >= {timeout}s, cargador={charging}): suspendiendo automáticamente...", flush=True)
+        threading.Thread(target=sleep_tablet, daemon=True).start()
+    elif idle_elapsed >= (timeout - dim_lead) and not dimmed:
+        cur_b = get_current_backlight()
+        dim_target = max(MIN_SAFE_BRIGHTNESS, cur_b // 4)
+        with _idle_lock:
+            if not is_dimmed_by_idle and is_screen_on:
+                pre_dim_backlight = cur_b if cur_b >= MIN_SAFE_BRIGHTNESS else saved_backlight_level
+                saved_backlight_level = pre_dim_backlight
+                is_dimmed_by_idle = True
+        set_backlight_hardware(dim_target)
+
 def housekeeping_worker():
-    """Hilo secundario para tareas periódicas (rotación, afinidades CPU, backlight watchdog y carga en reposo) sin bloquear la lectura de teclas."""
+    """Hilo secundario para tareas periódicas (rotación, afinidades CPU, backlight watchdog, inactividad y carga en reposo) sin bloquear la lectura de teclas."""
     last_check_hw = time.time()
     last_check_rot = time.time()
     last_save_time = 0.0
+    refresh_idle_settings(force=True)
     while True:
         time.sleep(2.0)
         now = time.time()
         try:
+            check_idle_timeout()
             if now - last_check_rot >= 2.0:
                 last_check_rot = now
                 check_and_remap_rotation()
@@ -1278,6 +1482,9 @@ def main():
     t_hk = threading.Thread(target=housekeeping_worker, daemon=True)
     t_hk.start()
 
+    t_idle = threading.Thread(target=idle_input_monitor, daemon=True)
+    t_idle.start()
+
     devs = get_grabbed_devices(include_kpd=True)
 
     while True:
@@ -1303,8 +1510,10 @@ def main():
                         if code == KEY_POWER and val == 1:
                             threading.Thread(target=toggle_screen_power, daemon=True).start()
                         elif code == KEY_VOLUMEUP:
+                            reset_idle_timer(restore_dim=True)
                             adjust_volume(up=True)
                         elif code == KEY_VOLUMEDOWN:
+                            reset_idle_timer(restore_dim=True)
                             adjust_volume(up=False)
 
             except BlockingIOError:

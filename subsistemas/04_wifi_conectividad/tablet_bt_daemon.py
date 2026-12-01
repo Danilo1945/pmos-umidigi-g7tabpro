@@ -134,6 +134,25 @@ def run_bridge():
         time.sleep(3)
 
 
+def watch_tablet_osk():
+    """Inicia tablet-osk-suite al arrancar Wayland/Phoc salvo desactivación manual."""
+    while True:
+        try:
+            sock = "/tmp/runtime-root/wayland-0"
+            disabled = "/tmp/runtime-root/tablet_osk.disabled"
+            ctl = "/usr/bin/tablet-osk-ctl"
+            if os.path.exists(ctl) and os.path.exists(sock) and not os.path.exists(disabled):
+                res = subprocess.run([ctl, "status"], capture_output=True, text=True)
+                if res.returncode == 0 and res.stdout.strip() == "OFF":
+                    time.sleep(1.5)
+                    if not os.path.exists(disabled):
+                        subprocess.run([ctl, "start"], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        time.sleep(3)
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+    threading.Thread(target=watch_tablet_osk, daemon=True).start()
     run_bridge()
