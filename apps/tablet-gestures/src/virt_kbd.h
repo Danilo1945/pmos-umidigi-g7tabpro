@@ -16,6 +16,7 @@ typedef struct {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *keymap;
     struct xkb_state *xkb_state;
+    int uinput_fd;
 } VirtKbd;
 
 bool virt_kbd_init(VirtKbd *vk,
@@ -25,5 +26,7 @@ void virt_kbd_destroy(VirtKbd *vk);
 
 void virt_kbd_send_back(VirtKbd *vk, struct wl_display *dpy);
 void virt_kbd_send_esc(VirtKbd *vk, struct wl_display *dpy);
+void virt_kbd_send_super(VirtKbd *vk, struct wl_display *dpy);
+void virt_kbd_send_switch_app(VirtKbd *vk, struct wl_display *dpy, bool reverse);
 
 #endif

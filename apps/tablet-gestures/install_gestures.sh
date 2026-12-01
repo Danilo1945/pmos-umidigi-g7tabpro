@@ -11,6 +11,12 @@ make -j4
 install -Dm755 tablet-gestures /usr/bin/tablet-gestures
 install -Dm755 tablet-gestures-ctl /usr/bin/tablet-gestures-ctl
 
+mkdir -p /etc/udev/rules.d
+cat << 'EOF' > /etc/udev/rules.d/99-tablet-gestures-kbd.rules
+SUBSYSTEM=="input", ATTRS{name}=="Tablet Gestures Virtual Kbd", MODE="0666", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1"
+EOF
+udevadm control --reload-rules >/dev/null 2>&1 || true
+
 mkdir -p /usr/share/applications
 cat << 'EOF' > /usr/share/applications/tablet-gestures-toggle.desktop
 [Desktop Entry]

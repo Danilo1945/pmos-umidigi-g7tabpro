@@ -35,6 +35,7 @@ typedef struct AppCtx {
     VirtKbd vkbd;
     EdgeSurface left;
     EdgeSurface right;
+    EdgeSurface bottom;
 
     EdgeSurface *active_touch_edge;
     EdgeSurface *active_ptr_edge;
@@ -67,6 +68,15 @@ static void dispatch_action(AppCtx *app, int action) {
     } else if (action == 2) {
         fprintf(stderr, "[tablet-gestures] Gesto largo -> Esc\n");
         virt_kbd_send_esc(&app->vkbd, app->g.display);
+    } else if (action == 3) {
+        fprintf(stderr, "[tablet-gestures] Borde inferior -> Overview (Super)\n");
+        virt_kbd_send_super(&app->vkbd, app->g.display);
+    } else if (action == 4) {
+        fprintf(stderr, "[tablet-gestures] Borde inferior -> Siguiente app (Alt+Tab)\n");
+        virt_kbd_send_switch_app(&app->vkbd, app->g.display, false);
+    } else if (action == 5) {
+        fprintf(stderr, "[tablet-gestures] Borde inferior -> App anterior (Alt+Shift+Tab)\n");
+        virt_kbd_send_switch_app(&app->vkbd, app->g.display, true);
     }
 }
 
@@ -77,7 +87,7 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
     AppCtx *app = data;
     if (!surface) return;
     EdgeSurface *es = wl_surface_get_user_data(surface);
-    if (es != &app->left && es != &app->right) return;
+    if (es != &app->left && es != &app->right && es != &app->bottom) return;
     if (app->active_touch_edge) return;
 
     app->active_touch_edge = es;
@@ -143,7 +153,7 @@ static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
     AppCtx *app = data;
     if (!app->ptr_pressed) {
         EdgeSurface *es = surface ? wl_surface_get_user_data(surface) : NULL;
-        app->active_ptr_edge = (es == &app->left || es == &app->right) ? es : NULL;
+        app->active_ptr_edge = (es == &app->left || es == &app->right || es == &app->bottom) ? es : NULL;
     }
     app->ptr_x = wl_fixed_to_double(sx);
     app->ptr_y = wl_fixed_to_double(sy);
@@ -331,13 +341,14 @@ int main(void) {
     }
 
     if (!edge_surface_init(&app.left, &app, EDGE_LEFT) ||
-        !edge_surface_init(&app.right, &app, EDGE_RIGHT)) {
+        !edge_surface_init(&app.right, &app, EDGE_RIGHT) ||
+        !edge_surface_init(&app.bottom, &app, EDGE_BOTTOM)) {
         fprintf(stderr, "[tablet-gestures] Error creando superficies de borde.\n");
         return 1;
     }
 
-    fprintf(stderr, "[tablet-gestures] Iniciado (bordes izq/der activos: %dpx hit, %.0fpx back, %.0fpx esc).\n",
-            EDGE_HIT_WIDTH, EDGE_TRIGGER_PX, EDGE_ESC_PX);
+    fprintf(stderr, "[tablet-gestures] Iniciado (izq/der: %dpx hit, %.0fpx back; inferior: arriba=Overview, izq/der=Alt+Tab).\n",
+            EDGE_HIT_WIDTH, EDGE_TRIGGER_PX);
 
     int wl_fd = wl_display_get_fd(app.g.display);
     while (g_running) {
@@ -348,10 +359,12 @@ int main(void) {
 
         uint64_t now = monotonic_ms();
         bool animating = edge_surface_tick(&app.left, now) |
-                         edge_surface_tick(&app.right, now);
+                         edge_surface_tick(&app.right, now) |
+                         edge_surface_tick(&app.bottom, now);
 
         if (app.left.dirty) edge_surface_render(&app.left);
         if (app.right.dirty) edge_surface_render(&app.right);
+        if (app.bottom.dirty) edge_surface_render(&app.bottom);
         wl_display_flush(app.g.display);
 
         struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
@@ -368,6 +381,7 @@ int main(void) {
 
     edge_surface_destroy(&app.left);
     edge_surface_destroy(&app.right);
+    edge_surface_destroy(&app.bottom);
     virt_kbd_destroy(&app.vkbd);
     if (app.touch) wl_touch_destroy(app.touch);
     if (app.pointer) wl_pointer_destroy(app.pointer);

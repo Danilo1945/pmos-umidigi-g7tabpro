@@ -93,8 +93,12 @@ static void update_input_region(EdgeSurface *s) {
 
     if (s->side == EDGE_LEFT) {
         wl_region_add(reg, 0, 0, hit_w, s->cfg_h);
-    } else {
+    } else if (s->side == EDGE_RIGHT) {
         wl_region_add(reg, s->cfg_w - hit_w, 0, hit_w, s->cfg_h);
+    } else {
+        int hit_h = 42;
+        if (hit_h > s->cfg_h) hit_h = s->cfg_h;
+        wl_region_add(reg, 0, s->cfg_h - hit_h, s->cfg_w, hit_h);
     }
     wl_surface_set_input_region(s->wl_surface, reg);
     wl_region_destroy(reg);
@@ -136,26 +140,37 @@ bool edge_surface_init(EdgeSurface *s, struct AppCtx *ctx, EdgeSide side) {
     if (!s->wl_surface) return false;
     wl_surface_set_user_data(s->wl_surface, s);
 
+    const char *ns = (s->side == EDGE_LEFT) ? "tablet-gesture-left"
+                   : (s->side == EDGE_RIGHT) ? "tablet-gesture-right"
+                                             : "tablet-gesture-bottom";
     s->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
         g->layer_shell, s->wl_surface, g->output,
-        ZWLR_LAYER_SHELL_V1_LAYER_TOP,
-        side == EDGE_LEFT ? "tablet-gesture-left" : "tablet-gesture-right");
+        ZWLR_LAYER_SHELL_V1_LAYER_TOP, ns);
     if (!s->layer_surface) {
         wl_surface_destroy(s->wl_surface);
         s->wl_surface = NULL;
         return false;
     }
 
-    uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                      ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                      (side == EDGE_LEFT ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
-                                         : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-
-    zwlr_layer_surface_v1_add_listener(s->layer_surface, &layer_listener, s);
-    zwlr_layer_surface_v1_set_anchor(s->layer_surface, anchor);
-    zwlr_layer_surface_v1_set_size(s->layer_surface, EDGE_VISUAL_WIDTH, 0);
-    /* Leave top bar (80px) and bottom gesture/dock area (64px) free */
-    zwlr_layer_surface_v1_set_margin(s->layer_surface, 80, 0, 64, 0);
+    if (s->side == EDGE_BOTTOM) {
+        uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                          ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                          ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        zwlr_layer_surface_v1_add_listener(s->layer_surface, &layer_listener, s);
+        zwlr_layer_surface_v1_set_anchor(s->layer_surface, anchor);
+        zwlr_layer_surface_v1_set_size(s->layer_surface, 0, EDGE_VISUAL_WIDTH);
+        zwlr_layer_surface_v1_set_margin(s->layer_surface, 0, 80, 0, 80);
+    } else {
+        uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                          ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                          (s->side == EDGE_LEFT ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                                : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_add_listener(s->layer_surface, &layer_listener, s);
+        zwlr_layer_surface_v1_set_anchor(s->layer_surface, anchor);
+        zwlr_layer_surface_v1_set_size(s->layer_surface, EDGE_VISUAL_WIDTH, 0);
+        /* Leave top bar (80px) and bottom gesture/dock area (64px) free */
+        zwlr_layer_surface_v1_set_margin(s->layer_surface, 80, 0, 64, 0);
+    }
     zwlr_layer_surface_v1_set_exclusive_zone(s->layer_surface, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         s->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
@@ -185,6 +200,7 @@ void edge_surface_on_down(EdgeSurface *s, int32_t id, double x, double y) {
     s->armed = false;
     s->is_esc = false;
     s->cancelled = false;
+    s->bottom_mode = 0;
     s->fade_alpha = 1.0;
     s->dirty = true;
 }
@@ -194,6 +210,39 @@ void edge_surface_on_motion(EdgeSurface *s, int32_t id, double x, double y) {
 
     s->cur_x = x;
     s->cur_y = y;
+
+    if (s->side == EDGE_BOTTOM) {
+        double dy = s->start_y - y;
+        double dx = x - s->start_x;
+        if (dy < 0.0) dy = 0.0;
+
+        if (s->bottom_mode == 0) {
+            if (dy >= 22.0 && dy >= fabs(dx) * 1.05) {
+                s->bottom_mode = 1;
+            } else if (fabs(dx) >= 24.0 && fabs(dx) > dy * 1.05) {
+                s->bottom_mode = (dx > 0.0) ? 2 : 3;
+            }
+        }
+
+        if (s->bottom_mode == 1) {
+            s->progress = dy / 55.0;
+            if (s->progress > 1.0) s->progress = 1.0;
+            s->armed = (dy >= 55.0);
+        } else if (s->bottom_mode == 2 || s->bottom_mode == 3) {
+            double adx = fabs(dx);
+            s->progress = adx / 55.0;
+            if (s->progress > 1.0) s->progress = 1.0;
+            s->armed = (adx >= 55.0);
+        } else {
+            s->progress = fmax(dy / 55.0, fabs(dx) / 55.0);
+            if (s->progress > 0.4) s->progress = 0.4;
+            s->armed = false;
+        }
+        s->is_esc = false;
+        s->fade_alpha = 1.0;
+        s->dirty = true;
+        return;
+    }
 
     double dx = (s->side == EDGE_LEFT) ? (x - s->start_x) : (s->start_x - x);
     double dy = fabs(y - s->start_y);
@@ -222,7 +271,13 @@ int edge_surface_on_up(EdgeSurface *s, int32_t id) {
 
     int action = 0;
     if (!s->cancelled && s->armed) {
-        action = s->is_esc ? 2 : 1;
+        if (s->side == EDGE_BOTTOM) {
+            if (s->bottom_mode == 1) action = 3;
+            else if (s->bottom_mode == 2) action = 4;
+            else if (s->bottom_mode == 3) action = 5;
+        } else {
+            action = s->is_esc ? 2 : 1;
+        }
     }
 
     s->active = false;
@@ -277,11 +332,67 @@ static void draw_pill(cairo_t *cr, EdgeSurface *s) {
 
     double w = (double)s->cfg_w;
     double h = (double)s->cfg_h;
+    double reach = 42.0 * s->progress;
+
+    if (s->side == EDGE_BOTTOM) {
+        double cx = s->cur_x;
+        if (cx < 70.0) cx = 70.0;
+        if (cx > w - 70.0) cx = w - 70.0;
+        double half_w = 72.0 - 12.0 * s->progress;
+
+        cairo_new_path(cr);
+        cairo_move_to(cr, cx - half_w, h);
+        cairo_curve_to(cr,
+                       cx - half_w * 0.48, h,
+                       cx - half_w * 0.36, h - reach,
+                       cx, h - reach);
+        cairo_curve_to(cr,
+                       cx + half_w * 0.36, h - reach,
+                       cx + half_w * 0.48, h,
+                       cx + half_w, h);
+        cairo_close_path(cr);
+
+        if (s->armed && (s->bottom_mode == 2 || s->bottom_mode == 3)) {
+            cairo_set_source_rgba(cr, 0.18, 0.68, 0.56, 0.92 * alpha);
+        } else if (s->armed) {
+            cairo_set_source_rgba(cr, 0.21, 0.52, 0.89, 0.90 * alpha);
+        } else {
+            cairo_set_source_rgba(cr, 0.10, 0.12, 0.15, 0.72 * alpha);
+        }
+        cairo_fill(cr);
+
+        if (reach >= 14.0) {
+            double iy = h - reach * 0.46;
+            double sz = 7.0 * (0.6 + 0.4 * s->progress);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, (s->armed ? 0.98 : 0.75) * alpha);
+            cairo_set_line_width(cr, 2.6);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            if (s->bottom_mode == 2) {
+                /* Right arrow -> Next app */
+                cairo_move_to(cr, cx - sz * 0.5, iy - sz);
+                cairo_line_to(cr, cx + sz * 0.5, iy);
+                cairo_line_to(cr, cx - sz * 0.5, iy + sz);
+            } else if (s->bottom_mode == 3) {
+                /* Left arrow -> Prev app */
+                cairo_move_to(cr, cx + sz * 0.5, iy - sz);
+                cairo_line_to(cr, cx - sz * 0.5, iy);
+                cairo_line_to(cr, cx + sz * 0.5, iy + sz);
+            } else {
+                /* Up arrow -> Home / Overview */
+                cairo_move_to(cr, cx - sz, iy + sz * 0.4);
+                cairo_line_to(cr, cx, iy - sz * 0.5);
+                cairo_line_to(cr, cx + sz, iy + sz * 0.4);
+            }
+            cairo_stroke(cr);
+        }
+        return;
+    }
+
     double cy = s->cur_y;
     if (cy < 70.0) cy = 70.0;
     if (cy > h - 70.0) cy = h - 70.0;
 
-    double reach = 42.0 * s->progress;
     double half_h = 68.0 - 12.0 * s->progress;
 
     cairo_new_path(cr);

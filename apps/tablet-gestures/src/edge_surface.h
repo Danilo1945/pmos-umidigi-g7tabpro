@@ -13,6 +13,7 @@
 typedef enum {
     EDGE_LEFT = 0,
     EDGE_RIGHT = 1,
+    EDGE_BOTTOM = 2,
 } EdgeSide;
 
 typedef struct {
@@ -52,6 +53,7 @@ typedef struct {
     bool armed;
     bool is_esc;
     bool cancelled;
+    int bottom_mode; /* 0=undecided, 1=up(home), 2=right(next), 3=left(prev) */
 
     /* Fade-out animation */
     double fade_alpha;
