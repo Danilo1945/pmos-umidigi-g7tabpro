@@ -28,6 +28,9 @@ Este repositorio consolida **todas las funcionalidades estables y probadas en si
 - **Audio Cuádruple:** Amplificadores inteligentes AW87359 con enrutamiento ALSA/PipeWire y detección de Jack 3.5mm.
 - **Batería y Carga Rápida:** Carga a 2A en PMIC MT6375 con telemetría OCV e indicador UPower D-Bus nativo en Phosh.
 - **Conectividad:** Wi-Fi 802.11ac y Bluetooth gestionados por NetworkManager y WMT.
+- **Suite Táctil Nativa en C (`apps/`):**
+  - [`tablet-osk-suite`](apps/tablet-osk-suite/README_TECLADO.md): Burbuja flotante, teclado dividido/unido, modo flotante o acoplado bajo ventana (`📌 Fijo`), 5 niveles de opacidad hasta `100%`, trackpad virtual posicionado junto a la burbuja, portapapeles persistente estilo Gboard y toque largo global (`500 ms`) → clic derecho para Copiar/Pegar sin abrir el teclado.
+  - [`tablet-gestures`](apps/tablet-gestures/README_GESTOS.md): Gestos estilo Android en `LAYER_TOP` (bordes izquierdo/derecho para Atrás `Alt+Left` / `Esc`, y borde inferior para Overview `Super` y cambio rápido de ventanas `Alt+Tab` / `Alt+Shift+Tab` vía `uinput`).
 
 Sirve como **código fuente canónico y punto de restauración determinista**: si en el desarrollo futuro se altera alguna configuración, cualquier subsistema puede restaurarse instantáneamente con un comando.
 

@@ -228,11 +228,35 @@ FUNCIONALIDADES_FINALES/
 │       └── README.md                  # Documentación completa de parches y DDK Valhall
 │
 ├── firmware/                          # Microcódigos binarios validados (AW87xxx, TDDI, WMT)
+├── apps/                              # Aplicaciones nativas Wayland en C11 (OSK y Gestos)
+│   ├── tablet-osk-suite/              # Teclado flotante/fijo, trackpad, portapapeles y longpress
+│   └── tablet-gestures/               # Gestos estilo Android (bordes laterales e inferior)
 └── tools/                             # Herramientas de diagnóstico y control remoto (CLI)
     ├── tablet_cmd.py                  # Shell interactiva por socket 2323
     ├── tablet_power.py                # Monitor y controlador de energía / sleep / wake
     └── restore_live_tablet.py         # Restaurador automático 1-click
 ```
+
+---
+
+## 8. APLICACIONES NATIVAS WAYLAND (`apps/`)
+
+### 8.1 `tablet-osk-suite` (`apps/tablet-osk-suite/`)
+- **Documentación detallada:** [`README_TECLADO.md`](apps/tablet-osk-suite/README_TECLADO.md).
+- Implementada en C11 (`wayland-client`, `cairo`, `pangocairo`, `xkbcommon`, `wlr-layer-shell`, `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`, `zwlr_data_control_v1`).
+- **Capacidades clave:**
+  - Burbuja flotante auto-ocultable con menú radial.
+  - Teclado dividido por defecto con botón **`▭ Unir` / `◫ Div`** y botón **`🪟 Flot` / `📌 Fijo`** (`dock_spacer` en `LAYER_TOP` con `exclusive_zone = alto_teclado` para encoger la ventana activa hacia arriba).
+  - Teclas `F1-F12` ocultas por defecto, 5 niveles de opacidad (`92%`, `100%`, `78%`, `62%`, `45%`), panel `✂ Sel` con `⌫` repetible continuo, portapapeles persistente estilo Gboard.
+  - Trackpad virtual que aparece por defecto al lado de la burbuja.
+  - Detector pasivo de toque largo (`longpress.c`): `500 ms` quieto fuera de la UI propia → `BTN_RIGHT` al soltar, ajustado a `output_transform`.
+
+### 8.2 `tablet-gestures` (`apps/tablet-gestures/`)
+- **Documentación detallada:** [`README_GESTOS.md`](apps/tablet-gestures/README_GESTOS.md).
+- Implementada en C11 (`wayland-client`, `cairo`, `xkbcommon`, `wlr-layer-shell`, `zwp_virtual_keyboard_v1`, `/dev/uinput`) en `LAYER_TOP` para convivir debajo de `tablet-osk-suite` (`LAYER_OVERLAY`).
+- **Bordes izquierdo y derecho (`22 px` hit):** swipe normal (`>= 60 px`) → `Alt+Left` (Atrás); swipe largo (`>= 380 px`) → `Esc`.
+- **Borde inferior (`42 px` hit):** swipe arriba (`>= 55 px`) → `Super` (Overview); swipe izquierda/derecha (`>= 55 px`) → `Alt+Shift+Tab` / `Alt+Tab` vía teclado virtual `/dev/uinput` (`99-tablet-gestures-kbd.rules`).
+- Arranque automático integrado en `subsistemas/03_pantalla_rotacion_touch/start_phosh.sh` (`tablet-osk-ctl start` y `tablet-gestures-ctl start`).
 
 ---
 *Documentación técnica consolidada, determinista y verificada en hardware real.*
