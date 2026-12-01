@@ -21,3 +21,11 @@ __pycache__/
 # Herramientas y entornos Node / REA clonados
 tools/node-v*/
 tools/rea-repo/
+
+# Compilacion nativa tablet-osk-suite
+apps/tablet-osk-suite/build/
+apps/tablet-osk-suite/tablet-osk-suite
+
+# Compilacion nativa tablet-gestures
+apps/tablet-gestures/build/
+apps/tablet-gestures/tablet-gestures

@@ -1,0 +1,118 @@
+#!/bin/sh
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-root}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/tmp/runtime-root/bus}"
+export NO_AT_BRIDGE=1
+
+SUP_PIDFILE="$XDG_RUNTIME_DIR/tablet_osk_sup.pid"
+APP_PIDFILE="$XDG_RUNTIME_DIR/tablet_osk.pid"
+DISABLED_FLAG="$XDG_RUNTIME_DIR/tablet_osk.disabled"
+LOG="/var/log/tablet_osk.log"
+
+app_pid() {
+    if [ -f "$APP_PIDFILE" ]; then
+        P=$(cat "$APP_PIDFILE" 2>/dev/null || true)
+        if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
+            echo "$P"
+            return 0
+        fi
+    fi
+    pgrep -f "^/usr/bin/tablet-osk-suite" 2>/dev/null | head -n 1 || true
+}
+
+is_running() {
+    [ -n "$(app_pid)" ]
+}
+
+start_sup() {
+    rm -f "$DISABLED_FLAG"
+    if [ -f "$SUP_PIDFILE" ]; then
+        OLD_PID=$(cat "$SUP_PIDFILE" 2>/dev/null || true)
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    setsid sh -c '
+        echo $$ > "'"$SUP_PIDFILE"'"
+        while [ ! -f "'"$DISABLED_FLAG"'" ] && [ -S "'"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"'" ]; do
+            /usr/bin/tablet-osk-suite >> "'"$LOG"'" 2>&1 || true
+            [ -f "'"$DISABLED_FLAG"'" ] && break
+            sleep 0.6
+        done
+        rm -f "'"$SUP_PIDFILE"'"
+    ' >/dev/null 2>&1 < /dev/null &
+}
+
+stop_sup() {
+    touch "$DISABLED_FLAG"
+    if [ -f "$SUP_PIDFILE" ]; then
+        SUP_PID=$(cat "$SUP_PIDFILE" 2>/dev/null || true)
+        [ -n "$SUP_PID" ] && kill -9 "$SUP_PID" 2>/dev/null || true
+        rm -f "$SUP_PIDFILE"
+    fi
+    for P in $(pgrep -f "^/usr/bin/tablet-osk-suite" 2>/dev/null); do
+        kill -15 "$P" 2>/dev/null || true
+    done
+    sleep 0.2
+    for P in $(pgrep -f "^/usr/bin/tablet-osk-suite" 2>/dev/null); do
+        kill -9 "$P" 2>/dev/null || true
+    done
+    rm -f "$APP_PIDFILE"
+}
+
+case "${1:-toggle}" in
+    start)
+        start_sup
+        ;;
+    stop)
+        stop_sup
+        ;;
+    restart)
+        stop_sup
+        sleep 0.2
+        start_sup
+        ;;
+    toggle)
+        if is_running; then
+            stop_sup
+        else
+            start_sup
+        fi
+        ;;
+    keyboard)
+        if ! is_running; then
+            start_sup
+            sleep 0.6
+        fi
+        P=$(app_pid)
+        [ -n "$P" ] && kill -USR1 "$P" 2>/dev/null || true
+        ;;
+    trackpad)
+        if ! is_running; then
+            start_sup
+            sleep 0.6
+        fi
+        P=$(app_pid)
+        [ -n "$P" ] && kill -USR2 "$P" 2>/dev/null || true
+        ;;
+    gamepad)
+        if ! is_running; then
+            start_sup
+            sleep 0.6
+        fi
+        P=$(app_pid)
+        [ -n "$P" ] && kill -HUP "$P" 2>/dev/null || true
+        ;;
+    status)
+        if is_running; then
+            echo "ON"
+        else
+            echo "OFF"
+        fi
+        ;;
+    *)
+        echo "Uso: $0 {start|stop|restart|toggle|keyboard|trackpad|gamepad|status}"
+        exit 1
+        ;;
+esac

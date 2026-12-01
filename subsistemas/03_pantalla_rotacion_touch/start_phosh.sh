@@ -134,6 +134,23 @@ gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null
 gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
 
 echo "[wrapper] Lanzando sesion GNOME Mobile Phosh..." >> /var/log/phosh_user.log
+if [ -x /usr/bin/tablet-osk-ctl ]; then
+    (
+        sleep 2.5
+        /usr/bin/tablet-osk-ctl start
+    ) &
+elif [ -x /usr/bin/tablet-osk-suite ]; then
+    (
+        sleep 2.5
+        exec /usr/bin/tablet-osk-suite >> /var/log/tablet_osk.log 2>&1
+    ) &
+fi
+if [ -x /usr/bin/tablet-gestures-ctl ]; then
+    (
+        sleep 2.8
+        /usr/bin/tablet-gestures-ctl start
+    ) &
+fi
 exec /usr/libexec/phosh -U >> /var/log/phosh_user.log 2>&1
 WRAPPEREOF
 chmod 755 /sysroot/usr/bin/phosh_wrapper.sh
