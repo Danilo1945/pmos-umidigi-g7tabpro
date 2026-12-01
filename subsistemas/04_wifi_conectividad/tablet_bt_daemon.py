@@ -135,18 +135,28 @@ def run_bridge():
 
 
 def watch_tablet_osk():
-    """Inicia tablet-osk-suite al arrancar Wayland/Phoc salvo desactivación manual."""
+    """Inicia tablet-osk-suite y tablet-gestures al arrancar Wayland/Phoc salvo desactivación manual."""
     while True:
         try:
             sock = "/tmp/runtime-root/wayland-0"
-            disabled = "/tmp/runtime-root/tablet_osk.disabled"
-            ctl = "/usr/bin/tablet-osk-ctl"
-            if os.path.exists(ctl) and os.path.exists(sock) and not os.path.exists(disabled):
-                res = subprocess.run([ctl, "status"], capture_output=True, text=True)
-                if res.returncode == 0 and res.stdout.strip() == "OFF":
-                    time.sleep(1.5)
-                    if not os.path.exists(disabled):
-                        subprocess.run([ctl, "start"], stderr=subprocess.DEVNULL)
+            if os.path.exists(sock):
+                disabled_osk = "/tmp/runtime-root/tablet_osk.disabled"
+                ctl_osk = "/usr/bin/tablet-osk-ctl"
+                if os.path.exists(ctl_osk) and not os.path.exists(disabled_osk):
+                    res = subprocess.run([ctl_osk, "status"], capture_output=True, text=True)
+                    if res.returncode == 0 and res.stdout.strip() == "OFF":
+                        time.sleep(1.5)
+                        if not os.path.exists(disabled_osk):
+                            subprocess.run([ctl_osk, "start"], stderr=subprocess.DEVNULL)
+
+                disabled_gest = "/tmp/runtime-root/tablet_gestures.disabled"
+                ctl_gest = "/usr/bin/tablet-gestures-ctl"
+                if os.path.exists(ctl_gest) and not os.path.exists(disabled_gest):
+                    res_g = subprocess.run([ctl_gest, "status"], capture_output=True, text=True)
+                    if res_g.returncode == 0 and res_g.stdout.strip() == "stopped":
+                        time.sleep(0.5)
+                        if not os.path.exists(disabled_gest):
+                            subprocess.run([ctl_gest, "start"], stderr=subprocess.DEVNULL)
         except Exception:
             pass
         time.sleep(3)
