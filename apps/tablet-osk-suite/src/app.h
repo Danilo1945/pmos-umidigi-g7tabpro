@@ -44,6 +44,7 @@ uint64_t now_ms(void);
 void app_schedule_repeat(AppState *app, uint32_t evdev_code, bool active);
 void app_schedule_bubble_hide(AppState *app, int delay_ms);
 void app_cancel_bubble_hide(AppState *app);
+void app_schedule_overlay_raise(AppState *app, int delay_ms);
 void app_toggle_squeekboard(AppState *app);
 void app_request_render(AppState *app, SurfaceRole role);
 void app_on_surface_configured(AppState *app, SurfaceRole role);
@@ -85,6 +86,9 @@ struct AppState {
     bool repeat_active;
 
     int bubble_tfd;
+    int raise_tfd;
+    int raise_stage;
+    uint64_t last_raise_ms;
     uint64_t last_own_touch_ms;
     bool running;
     bool squeekboard_off;

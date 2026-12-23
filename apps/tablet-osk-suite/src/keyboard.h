@@ -131,6 +131,8 @@ bool keyboard_init(AppState *app);
 void keyboard_destroy(AppState *app);
 void keyboard_set_visible(AppState *app, bool visible);
 bool keyboard_is_visible(AppState *app);
+void keyboard_raise_if_visible(AppState *app);
+bool keyboard_hit_screen_point(AppState *app, double px, double py, int margin);
 void keyboard_render_half(AppState *app, bool is_right, int dirty_key_idx);
 void keyboard_render_dock_spacer(AppState *app);
 void keyboard_reposition_for_screen(AppState *app);

@@ -59,6 +59,11 @@ def bring_up_bluetooth():
 
 def run_bridge():
     ensure_stpbt_node()
+    # Esperar a que termine la calibración RF de Wi-Fi (wlan0) al arranque antes de abrir /dev/stpbt
+    while not os.path.exists("/sys/class/net/wlan0") or os.path.exists("/tmp/wmt_wifi_start.lock"):
+        time.sleep(0.5)
+    time.sleep(1.5)
+    retry_delay = 3
     while True:
         stp_fd = None
         master_fd = None
@@ -121,7 +126,10 @@ def run_bridge():
                     except BlockingIOError:
                         pass
         except Exception as e:
-            print(f"[bt-daemon] Error en puente H4: {e}. Reintentando en 3s...", flush=True)
+            print(f"[bt-daemon] Error en puente H4: {e}. Reintentando en {retry_delay}s...", flush=True)
+            retry_delay = min(30, retry_delay * 2)
+        else:
+            retry_delay = 3
         finally:
             if btattach_proc and btattach_proc.poll() is None:
                 btattach_proc.terminate()
@@ -131,7 +139,7 @@ def run_bridge():
                         os.close(fd)
                     except Exception:
                         pass
-        time.sleep(3)
+        time.sleep(retry_delay)
 
 
 def watch_tablet_osk():

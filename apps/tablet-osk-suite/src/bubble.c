@@ -143,6 +143,54 @@ void bubble_reposition_for_screen(AppState *app) {
     bubble_render(app);
 }
 
+bool bubble_hit_screen_point(AppState *app, double px, double py, int margin) {
+    struct BubbleState *bs = app->bubble;
+    if (!bs || !bs->surf.visible) return false;
+    int w = bs->surf.width > 0 ? bs->surf.width : PEEK_SIZE;
+    int h = bs->surf.height > 0 ? bs->surf.height : PEEK_SIZE;
+    return (px >= (double)(bs->pos_x - margin) &&
+            px <= (double)(bs->pos_x + w + margin) &&
+            py >= (double)(bs->pos_y - margin) &&
+            py <= (double)(bs->pos_y + h + margin));
+}
+
+bool bubble_is_interacting(AppState *app) {
+    struct BubbleState *bs = app->bubble;
+    if (!bs) return false;
+    return bs->dragging || bs->mode == BUBBLE_MENU_OPEN;
+}
+
+void bubble_raise(AppState *app, bool open_menu) {
+    struct BubbleState *bs = app->bubble;
+    if (!bs || !bs->surf.visible) return;
+    if (bs->dragging) return;
+    if (open_menu) {
+        app_cancel_bubble_hide(app);
+        bs->mode = BUBBLE_MENU_OPEN;
+        bs->hover_sector = -1;
+        int x, y, w, h;
+        compute_geometry(app, bs->mode, &x, &y, &w, &h);
+        bs->pos_x = x;
+        bs->pos_y = y;
+        bs->surf.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+        bs->surf.width = w;
+        bs->surf.height = h;
+        bs->surf.margin_top = y;
+        bs->surf.margin_right = 0;
+        bs->surf.margin_bottom = 0;
+        bs->surf.margin_left = x;
+    }
+    shm_surface_raise(&bs->surf);
+    if (bs->mode == BUBBLE_MENU_OPEN) {
+        shm_surface_set_input_circle(&bs->surf, MENU_SIZE / 2, MENU_SIZE / 2, 114);
+    } else {
+        shm_surface_clear_input_region(&bs->surf);
+    }
+    if (bs->surf.wl_surface) {
+        wl_surface_commit(bs->surf.wl_surface);
+    }
+}
+
 static void draw_sector(cairo_t *cr, double cx, double cy, double r_in, double r_out,
                         double a1_deg, double a2_deg,
                         double r, double g, double b, double a,

@@ -10,6 +10,38 @@
 #include <sys/sysmacros.h>
 #include <linux/watchdog.h>
 #include <sched.h>
+#include <signal.h>
+
+static volatile sig_atomic_t g_pause_requested = 0;
+static volatile sig_atomic_t g_exit_requested = 0;
+
+static void handle_sigusr1(int sig) {
+    (void)sig;
+    g_pause_requested = 1;
+}
+
+static void handle_sigusr2(int sig) {
+    (void)sig;
+    g_pause_requested = 0;
+}
+
+static void handle_sigterm(int sig) {
+    (void)sig;
+    g_exit_requested = 1;
+}
+
+static void disarm_and_close_wdt(int *fd_ptr, int kmsg, const char *reason) {
+    if (*fd_ptr < 0) return;
+    int opt = WDIOS_DISABLECARD;
+    ioctl(*fd_ptr, WDIOC_SETOPTIONS, &opt);
+    ssize_t wr = write(*fd_ptr, "V", 1);
+    (void)wr;
+    close(*fd_ptr);
+    *fd_ptr = -1;
+    if (kmsg >= 0) {
+        dprintf(kmsg, "<1>[wdt_pet] Watchdog hardware desarmado limpiamente (%s)\n", reason);
+    }
+}
 
 static int open_and_test(const char *path, int kmsg) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -125,18 +157,34 @@ int main(int argc, char *argv[]) {
         perror("sched_setscheduler");
     }
 
+    signal(SIGUSR1, handle_sigusr1);
+    signal(SIGUSR2, handle_sigusr2);
+    signal(SIGTERM, handle_sigterm);
+    signal(SIGINT, handle_sigterm);
+
     int kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (kmsg >= 0) {
-        dprintf(kmsg, "<1>[wdt_pet] MediaTek Watchdog Feeder v14 iniciado (PID %d, SCHED_FIFO 99)\n", getpid());
+        dprintf(kmsg, "<1>[wdt_pet] MediaTek Watchdog Feeder v15 iniciado (PID %d, SCHED_FIFO 99, soporte s2idle SIGUSR1/SIGUSR2)\n", getpid());
     }
 
     int fd = -1;
     unsigned long count = 0;
 
-    while (1) {
+    while (!g_exit_requested) {
+        if (g_pause_requested) {
+            if (fd >= 0) {
+                disarm_and_close_wdt(&fd, kmsg, "SIGUSR1 s2idle");
+            }
+            usleep(100000);
+            continue;
+        }
+
         if (fd < 0) {
             fd = resolve_watchdog_fd(kmsg);
-            if (fd < 0 && kmsg >= 0 && (count % 10 == 0)) {
+            if (fd >= 0) {
+                int timeout = 31;
+                ioctl(fd, WDIOC_SETTIMEOUT, &timeout);
+            } else if (kmsg >= 0 && (count % 10 == 0)) {
                 dprintf(kmsg, "<3>[wdt_pet] Esperando registro del Watchdog en el kernel...\n");
             }
         }
@@ -151,7 +199,7 @@ int main(int argc, char *argv[]) {
             }
             if (fd >= 0) {
                 count++;
-                if (kmsg >= 0 && (count % 30 == 0)) {
+                if (kmsg >= 0 && (count % 60 == 0)) {
                     dprintf(kmsg, "<1>[wdt_pet] Latido #%lu enviado al Watchdog (sistema vivo)\n", count);
                 }
             }
@@ -159,5 +207,7 @@ int main(int argc, char *argv[]) {
 
         usleep(500000); // Latido cada 500ms (2 veces por segundo)
     }
+
+    disarm_and_close_wdt(&fd, kmsg, "SIGTERM");
     return 0;
 }

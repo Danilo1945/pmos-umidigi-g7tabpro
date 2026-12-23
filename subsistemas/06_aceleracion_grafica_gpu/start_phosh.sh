@@ -230,10 +230,10 @@ done
 sleep 0.5
 
 # 3. Configuraciones de energia seguras para GNOME y animaciones fluidas a 60 FPS
+# (No sobrescribir org.gnome.desktop.session idle-delay para respetar Etapa 1 de apagado de pantalla en Configuración -> Energía)
 gsettings set org.gnome.settings-daemon.plugins.power active false 2>/dev/null || true
 gsettings set org.gnome.settings-daemon.plugins.color active false 2>/dev/null || true
 gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null || true
-gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
 gsettings set org.gnome.desktop.interface enable-animations true 2>/dev/null || true
 gsettings set sm.puri.phosh favorites "['org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'org.gnome.Contacts.desktop', 'firefox.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Calculator.desktop', 'org.gnome.Console.desktop', 'org.gnome.Settings.desktop']" 2>/dev/null || true
 dconf write /sm/puri/phosh/enable-suspend true 2>/dev/null || true
@@ -250,6 +250,20 @@ fi
 chmod 666 /dev/rfkill 2>/dev/null || true
 if [ -x /usr/libexec/gsd-rfkill ] && ! pgrep -x gsd-rfkill >/dev/null 2>&1; then
     /usr/libexec/gsd-rfkill >/var/log/gsd-rfkill.log 2>&1 &
+fi
+
+# 4.1 Iniciar de forma permanente los gestos de borde y la suite de teclado flotante (salvo desactivación manual)
+if [ -x /usr/bin/tablet-gestures-ctl ] && [ ! -f /tmp/runtime-root/tablet_gestures.disabled ]; then
+    /usr/bin/tablet-gestures-ctl start >/dev/null 2>&1 || true
+fi
+if [ -x /usr/bin/tablet-osk-ctl ] && [ ! -f /tmp/runtime-root/tablet_osk.disabled ]; then
+    /usr/bin/tablet-osk-ctl start >/dev/null 2>&1 || true
+fi
+if [ -x /usr/bin/tablet-rotate-suggest ] && ! pgrep -x tablet-rotate-suggest >/dev/null 2>&1; then
+    (for _i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/hf_manager ] && break; sleep 0.5; done; /usr/bin/tablet-rotate-suggest >/tmp/tablet_rotate.log 2>&1) &
+fi
+if [ -x /usr/bin/tablet_gps_sync.py ] && ! pgrep -f tablet_gps_sync.py >/dev/null 2>&1; then
+    /usr/bin/python3 -u /usr/bin/tablet_gps_sync.py >/tmp/tablet_gps_sync.log 2>&1 &
 fi
 
 export SDL_VIDEODRIVER=wayland
@@ -271,8 +285,8 @@ chmod 755 "$WRAPPER_TARGET"
 
 # 8. Autoejecución en entorno chroot de postmarketOS si se invoca desde initramfs
 if [ ! -f /usr/bin/phoc ] && [ -f /sysroot/usr/bin/phoc ]; then
-    # Si el Wi-Fi aún no se ha levantado desde el initramfs, dispararlo en segundo plano
-    if ! ip link show wlan0 >/dev/null 2>&1; then
+    # Si el Wi-Fi aún no se ha levantado ni hay una inicialización en curso, dispararlo en segundo plano
+    if ! ip link show wlan0 >/dev/null 2>&1 && ! pgrep -f wmt_wifi_start.sh >/dev/null 2>&1 && [ ! -d /tmp/wmt_wifi_start.lock ]; then
         [ -x /bin/wmt_wifi_start.sh ] && /bin/wmt_wifi_start.sh >/tmp/wmt_wifi_init.log 2>&1 &
     fi
     grep -q ' /sysroot/proc ' /proc/mounts || mount -t proc proc /sysroot/proc 2>/dev/null || true

@@ -43,6 +43,9 @@ void bubble_destroy(AppState *app);
 void bubble_render(AppState *app);
 void bubble_collapse_to_tab(AppState *app);
 void bubble_reposition_for_screen(AppState *app);
+bool bubble_hit_screen_point(AppState *app, double px, double py, int margin);
+bool bubble_is_interacting(AppState *app);
+void bubble_raise(AppState *app, bool open_menu);
 
 void bubble_on_touch_down(AppState *app, TouchSlot *slot);
 void bubble_on_touch_motion(AppState *app, TouchSlot *slot, double x, double y);

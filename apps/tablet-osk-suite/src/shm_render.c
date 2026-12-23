@@ -68,6 +68,7 @@ static bool alloc_buf(struct wl_shm *shm, ShmBuffer *b, int w, int h) {
 static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
                             uint32_t serial, uint32_t w, uint32_t h) {
     ShmSurface *s = data;
+    if (!s || ls != s->layer_surface) return;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     s->cfg_w = (int)w;
     s->cfg_h = (int)h;
@@ -81,6 +82,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
 
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
     ShmSurface *s = data;
+    if (!s || ls != s->layer_surface) return;
     s->visible = false;
     s->configured = false;
     s->awaiting_configure = false;
@@ -225,6 +227,33 @@ void shm_surface_set_layer(ShmSurface *s, uint32_t layer) {
         zwlr_layer_surface_v1_set_layer(s->layer_surface, layer);
         wl_surface_commit(s->wl_surface);
     }
+}
+
+void shm_surface_raise(ShmSurface *s) {
+    if (!s || !s->visible || !s->app || !s->app->display) return;
+    if (s->width <= 0 || s->height <= 0) return;
+
+    struct wl_surface *old_wl = s->wl_surface;
+    struct zwlr_layer_surface_v1 *old_ls = s->layer_surface;
+
+    s->wl_surface = NULL;
+    s->layer_surface = NULL;
+    s->configured = false;
+    s->awaiting_configure = false;
+
+    if (!create_layer_surface(s)) {
+        s->wl_surface = old_wl;
+        s->layer_surface = old_ls;
+        s->configured = (old_wl != NULL && old_ls != NULL);
+        return;
+    }
+
+    /* Roundtrip recibe layer_configure y deja encolado attach+commit del buffer
+     * nuevo en la nueva superficie ANTES de destruir la vieja: swap atómico sin parpadeo. */
+    wl_display_roundtrip(s->app->display);
+
+    if (old_ls) zwlr_layer_surface_v1_destroy(old_ls);
+    if (old_wl) wl_surface_destroy(old_wl);
 }
 
 void shm_surface_set_visible(ShmSurface *s, bool visible,

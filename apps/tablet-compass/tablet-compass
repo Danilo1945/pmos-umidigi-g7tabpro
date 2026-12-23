@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""
+tablet-compass - App GTK3 nativa (Phosh) de Brujula y Magnetometro 3D.
+Renderiza la rosa de los vientos en SVG nativo (GdkPixbuf) sin requerir py3-cairo.
+Lee directamente /dev/hf_manager (MAG tipo 2 + ORIENTATION tipo 3) del SCP MT6789.
+Apaga ambos sensores al cerrar la ventana (0 mA).
+"""
+
+import math
+import os
+import select
+import signal
+import stat
+import struct
+import subprocess
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, GLib, Gdk, GdkPixbuf
+
+HF_CMD_SIZE = 52
+HF_EVENT_SIZE = 38
+SENSOR_TYPE_MAG = 2
+SENSOR_TYPE_ORIENT = 3
+
+CARDINALS = [
+    (0, "N"), (45, "NE"), (90, "E"), (135, "SE"),
+    (180, "S"), (225, "SO"), (270, "O"), (315, "NO"),
+]
+
+
+def heading_to_cardinal(deg):
+    idx = int(((deg + 22.5) % 360.0) // 45.0)
+    return CARDINALS[idx][1]
+
+
+def ensure_hf_manager():
+    kver = os.uname().release
+    insmod = "/usr/sbin/insmod" if os.path.exists("/usr/sbin/insmod") else "insmod"
+
+    def _get_major():
+        try:
+            with open("/proc/devices", "r") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) == 2 and parts[1] == "hf_manager":
+                        return int(parts[0])
+        except Exception:
+            pass
+        return None
+
+    major = _get_major()
+    if major is None:
+        for mod in ("hf_manager.ko", "sensorhub.ko"):
+            p = f"/lib/modules/{kver}/{mod}"
+            if os.path.exists(p):
+                subprocess.call([insmod, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+        major = _get_major()
+
+    if major is None:
+        raise RuntimeError("No se pudo cargar hf_manager.ko / sensorhub.ko")
+
+    need_mknod = True
+    if os.path.exists("/dev/hf_manager"):
+        try:
+            st = os.stat("/dev/hf_manager")
+            if stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == major:
+                need_mknod = False
+            else:
+                os.unlink("/dev/hf_manager")
+        except Exception:
+            pass
+    if need_mknod:
+        os.mknod("/dev/hf_manager", 0o666 | stat.S_IFCHR, os.makedev(major, 0))
+    os.chmod("/dev/hf_manager", 0o666)
+
+
+def get_screen_rotation_offset():
+    try:
+        out = subprocess.check_output(
+            ["wlr-randr"],
+            env={**os.environ, "XDG_RUNTIME_DIR": "/tmp/runtime-root", "WAYLAND_DISPLAY": "wayland-0"},
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("Transform:"):
+                val = line.split(":", 1)[1].strip()
+                if val == "90":
+                    return 90.0
+                if val == "270":
+                    return 270.0
+                if val == "normal":
+                    return 0.0
+                return 180.0
+    except Exception:
+        pass
+    return 180.0
+
+
+def build_compass_svg(heading_deg, pitch_deg, roll_deg, size=320):
+    cx = cy = size / 2.0
+    r = size * 0.43
+    ticks = []
+    for deg in range(0, 360, 10):
+        ang = math.radians(deg - 90)
+        is_major = (deg % 30 == 0)
+        r_out = r - 6
+        r_in = r - (18 if is_major else 10)
+        x1 = cx + math.cos(ang) * r_in
+        y1 = cy + math.sin(ang) * r_in
+        x2 = cx + math.cos(ang) * r_out
+        y2 = cy + math.sin(ang) * r_out
+        col = "#ef5350" if deg == 0 else ("#cfd8dc" if is_major else "#546e7a")
+        sw = 2.6 if is_major else 1.2
+        ticks.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{col}" stroke-width="{sw}"/>')
+
+    px = max(-1.0, min(1.0, roll_deg / 45.0))
+    py = max(-1.0, min(1.0, pitch_deg / 45.0))
+    bx = cx + px * 18.0
+    by = cy + py * 18.0
+
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
+  <circle cx="{cx}" cy="{cy}" r="{r:.1f}" fill="#17202a" stroke="#37474f" stroke-width="3.5"/>
+  <!-- Indicador fijo superior -->
+  <polygon points="{cx},{cy - r - 11:.1f} {cx - 9},{cy - r + 4:.1f} {cx + 9},{cy - r + 4:.1f}" fill="#4fc3f7"/>
+  <!-- Dial rotatorio -->
+  <g transform="rotate({-heading_deg:.2f} {cx} {cy})">
+    {''.join(ticks)}
+    <text x="{cx}" y="{cy - r + 38:.1f}" fill="#ef5350" font-family="Sans" font-size="22" font-weight="bold" text-anchor="middle">N</text>
+    <text x="{cx + r - 30:.1f}" y="{cy + 7:.1f}" fill="#eceff1" font-family="Sans" font-size="18" font-weight="bold" text-anchor="middle">E</text>
+    <text x="{cx}" y="{cy + r - 24:.1f}" fill="#eceff1" font-family="Sans" font-size="18" font-weight="bold" text-anchor="middle">S</text>
+    <text x="{cx - r + 30:.1f}" y="{cy + 7:.1f}" fill="#eceff1" font-family="Sans" font-size="18" font-weight="bold" text-anchor="middle">O</text>
+    <!-- Aguja Norte/Sur -->
+    <polygon points="{cx},{cy - r * 0.56:.1f} {cx + 11},{cy} {cx - 11},{cy}" fill="#ef5350"/>
+    <polygon points="{cx},{cy + r * 0.56:.1f} {cx + 11},{cy} {cx - 11},{cy}" fill="#cfd8dc"/>
+  </g>
+  <!-- Burbuja de nivel -->
+  <circle cx="{cx}" cy="{cy}" r="24" fill="#0f141a" fill-opacity="0.7" stroke="#4fc3f7" stroke-opacity="0.5" stroke-width="1.5"/>
+  <circle cx="{bx:.1f}" cy="{by:.1f}" r="7" fill="#4fc3f7"/>
+</svg>"""
+    return svg.encode("utf-8")
+
+
+CSS = b"""
+window {
+    background-color: #0f141a;
+    color: #eef2f7;
+}
+.heading-big {
+    font-size: 42px;
+    font-weight: 800;
+    color: #4fc3f7;
+}
+.card {
+    background-color: #18202a;
+    border-radius: 14px;
+    padding: 12px 16px;
+    border: 1px solid #263242;
+}
+.metric-title {
+    font-size: 12px;
+    color: #90a4ae;
+    font-weight: 600;
+}
+.metric-val {
+    font-size: 16px;
+    font-weight: 700;
+    color: #eceff1;
+}
+.warn-label {
+    color: #ffb74d;
+    font-size: 13px;
+}
+.ok-label {
+    color: #81c784;
+    font-size: 13px;
+}
+"""
+
+
+class CompassApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Brujula")
+        self.set_default_size(460, 740)
+        self.set_border_width(14)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.running = True
+        self.lock = threading.Lock()
+        self.heading = 0.0
+        self.smooth_heading = 0.0
+        self.smooth_init = False
+        self.pitch = 0.0
+        self.roll = 0.0
+        self.bx = 0.0
+        self.by = 0.0
+        self.bz = 0.0
+        self.bmag = 0.0
+        self.error_msg = None
+        self.last_drawn_heading = -999.0
+
+        self._build_ui()
+        self.connect("destroy", self._on_destroy)
+
+        self.worker = threading.Thread(target=self._sensor_loop, daemon=True)
+        self.worker.start()
+        GLib.timeout_add(80, self._tick_ui)
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(root)
+
+        self.heading_lbl = Gtk.Label(label="---°")
+        self.heading_lbl.get_style_context().add_class("heading-big")
+        root.pack_start(self.heading_lbl, False, False, 0)
+
+        self.status_lbl = Gtk.Label(label="Inicializando magnetometro SCP...")
+        self.status_lbl.get_style_context().add_class("ok-label")
+        root.pack_start(self.status_lbl, False, False, 0)
+
+        self.dial_img = Gtk.Image()
+        self.dial_img.set_size_request(320, 320)
+        root.pack_start(self.dial_img, True, True, 0)
+
+        mag_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        mag_card.get_style_context().add_class("card")
+        root.pack_start(mag_card, False, False, 0)
+
+        t1 = Gtk.Label(label="CAMPO MAGNETICO 3D (MICROTESLA)")
+        t1.get_style_context().add_class("metric-title")
+        t1.set_xalign(0.0)
+        mag_card.pack_start(t1, False, False, 0)
+
+        self.mag_lbl = Gtk.Label(label="Bx: 0.0   By: 0.0   Bz: 0.0   |B|: 0.0 uT")
+        self.mag_lbl.get_style_context().add_class("metric-val")
+        self.mag_lbl.set_xalign(0.0)
+        mag_card.pack_start(self.mag_lbl, False, False, 0)
+
+        tilt_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        tilt_card.get_style_context().add_class("card")
+        root.pack_start(tilt_card, False, False, 0)
+
+        t2 = Gtk.Label(label="INCLINACION (NIVEL)")
+        t2.get_style_context().add_class("metric-title")
+        t2.set_xalign(0.0)
+        tilt_card.pack_start(t2, False, False, 0)
+
+        self.tilt_lbl = Gtk.Label(label="Pitch: 0.0°    Roll: 0.0°")
+        self.tilt_lbl.get_style_context().add_class("metric-val")
+        self.tilt_lbl.set_xalign(0.0)
+        tilt_card.pack_start(self.tilt_lbl, False, False, 0)
+
+    def _sensor_loop(self):
+        fd = None
+        try:
+            ensure_hf_manager()
+            fd = os.open("/dev/hf_manager", os.O_RDWR | os.O_NONBLOCK)
+            for st in (SENSOR_TYPE_MAG, SENSOR_TYPE_ORIENT):
+                cmd = bytearray(HF_CMD_SIZE)
+                cmd[0] = st
+                cmd[1] = 1
+                struct.pack_into("<qq", cmd, 8, 60000000, 0)
+                os.write(fd, cmd)
+
+            rot_offset = get_screen_rotation_offset()
+            last_rot = time.monotonic()
+
+            while self.running:
+                r, _, _ = select.select([fd], [], [], 0.3)
+                now = time.monotonic()
+                if now - last_rot > 2.5:
+                    rot_offset = get_screen_rotation_offset()
+                    last_rot = now
+                if not r:
+                    continue
+                data = os.read(fd, HF_EVENT_SIZE * 32)
+                if not data:
+                    continue
+                for i in range(0, len(data) - (len(data) % HF_EVENT_SIZE), HF_EVENT_SIZE):
+                    _, stype, _, _, _, w0, w1, w2, _, _, _, _ = struct.unpack(
+                        "<qBBBBiiiiiiH", data[i : i + HF_EVENT_SIZE]
+                    )
+                    with self.lock:
+                        if stype == SENSOR_TYPE_MAG:
+                            bx, by, bz = w0 / 1000.0, w1 / 1000.0, w2 / 1000.0
+                            mag = math.sqrt(bx * bx + by * by + bz * bz)
+                            if mag < 500.0:
+                                self.bx, self.by, self.bz, self.bmag = bx, by, bz, mag
+                        elif stype == SENSOR_TYPE_ORIENT:
+                            az = (w0 / 1e6 + rot_offset) % 360.0
+                            self.heading = az
+                            self.pitch = w1 / 1e6
+                            self.roll = w2 / 1e6
+        except Exception as e:
+            with self.lock:
+                self.error_msg = str(e)
+        finally:
+            if fd is not None:
+                for st in (SENSOR_TYPE_MAG, SENSOR_TYPE_ORIENT):
+                    try:
+                        cmd = bytearray(HF_CMD_SIZE)
+                        cmd[0] = st
+                        cmd[1] = 0
+                        os.write(fd, cmd)
+                    except Exception:
+                        pass
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+    def _tick_ui(self):
+        if not self.running:
+            return False
+        with self.lock:
+            err = self.error_msg
+            hd = self.heading
+            pitch, roll = self.pitch, self.roll
+            bx, by, bz, bmag = self.bx, self.by, self.bz, self.bmag
+
+        if err:
+            self.status_lbl.set_text(f"Error: {err}")
+            return True
+
+        if not self.smooth_init:
+            self.smooth_heading = hd
+            self.smooth_init = True
+        else:
+            diff = (hd - self.smooth_heading + 540.0) % 360.0 - 180.0
+            self.smooth_heading = (self.smooth_heading + diff * 0.30) % 360.0
+
+        card = heading_to_cardinal(self.smooth_heading)
+        self.heading_lbl.set_text(f"{int(round(self.smooth_heading)) % 360:03d}° {card}")
+        self.mag_lbl.set_text(
+            f"Bx: {bx:+5.1f}   By: {by:+5.1f}   Bz: {bz:+5.1f}   |B|: {bmag:4.1f} uT"
+        )
+        self.tilt_lbl.set_text(f"Pitch: {pitch:+5.1f}°     Roll: {roll:+5.1f}°")
+
+        ctx = self.status_lbl.get_style_context()
+        if bmag > 0 and (bmag < 20.0 or bmag > 65.0):
+            ctx.remove_class("ok-label")
+            ctx.add_class("warn-label")
+            self.status_lbl.set_text(
+                f"Interferencia magnetica ({bmag:.0f} uT) - mueve la tablet en '8' para calibrar"
+            )
+        elif bmag > 0:
+            ctx.remove_class("warn-label")
+            ctx.add_class("ok-label")
+            self.status_lbl.set_text("Campo magnetico terrestre normal (calibrado)")
+
+        if abs(self.smooth_heading - self.last_drawn_heading) >= 0.4 or self.last_drawn_heading < 0:
+            self.last_drawn_heading = self.smooth_heading
+            try:
+                loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+                loader.write(build_compass_svg(self.smooth_heading, pitch, roll, size=320))
+                loader.close()
+                self.dial_img.set_from_pixbuf(loader.get_pixbuf())
+            except Exception:
+                pass
+        return True
+
+    def _on_destroy(self, *_args):
+        self.running = False
+        Gtk.main_quit()
+
+
+def main():
+    app = CompassApp()
+    signal.signal(signal.SIGINT, lambda *_: app.destroy())
+    signal.signal(signal.SIGTERM, lambda *_: app.destroy())
+    app.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

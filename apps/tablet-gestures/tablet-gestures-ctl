@@ -35,7 +35,11 @@ start_sup() {
 
     setsid sh -c '
         echo $$ > "'"$SUP_PIDFILE"'"
-        while [ ! -f "'"$DISABLED_FLAG"'" ] && [ -S "'"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"'" ]; do
+        while [ ! -f "'"$DISABLED_FLAG"'" ]; do
+            if [ ! -S "'"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"'" ]; then
+                sleep 0.5
+                continue
+            fi
             /usr/bin/tablet-gestures >> "'"$LOG"'" 2>&1 || true
             [ -f "'"$DISABLED_FLAG"'" ] && break
             sleep 0.6

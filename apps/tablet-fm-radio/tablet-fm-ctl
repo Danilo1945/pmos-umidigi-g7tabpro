@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""
+tablet-fm-ctl - Controlador CLI y preparador de driver para la Radio FM MT6631/MT6789.
+Asegura que fmradio_drv_mt6631_6635.ko este cargado y que /dev/fm exista.
+"""
+
+import fcntl
+import os
+import stat
+import struct
+import subprocess
+import sys
+
+FM_IOCTL_POWERUP    = 0xc008f500
+FM_IOCTL_POWERDOWN  = 0xc008f501
+FM_IOCTL_TUNE       = 0xc008f502
+FM_IOCTL_SETVOL     = 0xc008f504
+FM_IOCTL_GETVOL     = 0xc008f505
+FM_IOCTL_MUTE       = 0xc008f506
+FM_IOCTL_GETRSSI    = 0xc008f507
+FM_IOCTL_GETMONOSTERO = 0xc008f50d
+FM_IOCTL_RDS_ONOFF  = 0xc008f512
+FM_IOCTL_ANA_SWITCH = 0xc008f51e
+
+
+def get_fm_major():
+    try:
+        with open("/proc/devices", "r") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) == 2 and parts[1] == "fm":
+                    return int(parts[0])
+    except Exception:
+        pass
+    return None
+
+
+def ensure_driver():
+    major = get_fm_major()
+    if major is None:
+        kver = os.uname().release
+        candidates = [
+            f"/lib/modules/{kver}/fmradio_drv_mt6631_6635.ko",
+            "/lib/modules/fmradio_drv_mt6631_6635.ko",
+        ]
+        loaded = False
+        for path in candidates:
+            if os.path.exists(path):
+                r = subprocess.run(["insmod", path], capture_output=True, text=True)
+                if r.returncode == 0 or "File exists" in r.stderr:
+                    loaded = True
+                    break
+        if not loaded:
+            raise RuntimeError("No se pudo cargar fmradio_drv_mt6631_6635.ko")
+        major = get_fm_major()
+        if major is None:
+            raise RuntimeError("Modulo FM cargado pero no aparecio 'fm' en /proc/devices")
+
+    need_mknod = True
+    if os.path.exists("/dev/fm"):
+        try:
+            st = os.stat("/dev/fm")
+            if stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == major:
+                need_mknod = False
+            else:
+                os.unlink("/dev/fm")
+        except Exception:
+            pass
+
+    if need_mknod:
+        os.mknod("/dev/fm", 0o666 | stat.S_IFCHR, os.makedev(major, 0))
+    os.chmod("/dev/fm", 0o666)
+    return major
+
+
+def cmd_status():
+    major = get_fm_major()
+    dev_ok = os.path.exists("/dev/fm")
+    proc_fm = "?"
+    try:
+        proc_fm = open("/proc/fm").read().strip()
+    except Exception:
+        pass
+    print(f"driver_loaded={major is not None} major={major} dev_fm={dev_ok} proc_fm={proc_fm}")
+
+
+def cmd_scan(step_khz=200):
+    ensure_driver()
+    fd = os.open("/dev/fm", os.O_RDWR)
+    try:
+        parm = bytearray(struct.pack("<BBBBHH", 0, 1, 1, 0, 8850, 8850))
+        fcntl.ioctl(fd, FM_IOCTL_POWERUP, parm)
+        fcntl.ioctl(fd, FM_IOCTL_MUTE, bytearray(struct.pack("<I", 1)))
+        start = 8770 if step_khz == 200 else 8750
+        step = step_khz // 10
+        hits = []
+        for f in range(start, 10801, step):
+            p = bytearray(struct.pack("<BBBBHH", 0, 1, 1, 0, f, f))
+            fcntl.ioctl(fd, FM_IOCTL_TUNE, p)
+            rssi = bytearray(4)
+            fcntl.ioctl(fd, FM_IOCTL_GETRSSI, rssi)
+            rv = struct.unpack("<i", rssi)[0]
+            if rv > -92:
+                hits.append((f / 100.0, rv))
+                print(f"{f/100.0:6.1f} MHz  RSSI={rv} dBm", flush=True)
+        print(f"Total: {len(hits)} emisoras encontradas")
+    finally:
+        try:
+            fcntl.ioctl(fd, FM_IOCTL_POWERDOWN, bytearray(struct.pack("<i", 0)))
+        except Exception:
+            pass
+        os.close(fd)
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if arg == "ensure-driver":
+        major = ensure_driver()
+        print(f"OK major={major}")
+    elif arg == "status":
+        cmd_status()
+    elif arg == "scan":
+        step = int(sys.argv[2]) if len(sys.argv) > 2 else 200
+        cmd_scan(step)
+    else:
+        print("Uso: tablet-fm-ctl [ensure-driver|status|scan [100|200]]")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

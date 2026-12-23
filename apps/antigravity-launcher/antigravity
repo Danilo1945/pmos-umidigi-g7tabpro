@@ -1,0 +1,50 @@
+#!/bin/sh
+# Lanzador de Antigravity (Electron glibc arm64) sobre postmarketOS (musl)
+# Ejecuta el binario oficial dentro de /opt/debian-chroot compartiendo Wayland/D-Bus/home.
+R=/opt/debian-chroot
+LOG=/var/log/antigravity.log
+
+if [ ! -x "$R/usr/share/antigravity/antigravity" ]; then
+    echo "Antigravity no está instalado en $R" >&2
+    exit 1
+fi
+
+# Montajes compartidos con el sistema anfitrión (idempotentes)
+for d in dev proc sys run tmp root; do
+    mkdir -p "$R/$d"
+    mountpoint -q "$R/$d" 2>/dev/null || mount --rbind "/$d" "$R/$d" 2>/dev/null
+done
+cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
+cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
+
+# Heredar la sesión gráfica de Phosh si se lanza desde fuera (Telnet/SSH)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] || [ -z "$WAYLAND_DISPLAY" ]; then
+    PP=$(pidof phosh 2>/dev/null | awk '{print $1}')
+    if [ -n "$PP" ] && [ -r "/proc/$PP/environ" ]; then
+        for v in DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_RUNTIME_DIR LANG; do
+            eval "cur=\$$v"
+            if [ -z "$cur" ]; then
+                val=$(tr '\0' '\n' < "/proc/$PP/environ" | sed -n "s/^$v=//p" | head -n 1)
+                [ -n "$val" ] && export "$v=$val"
+            fi
+        done
+    fi
+fi
+: "${XDG_RUNTIME_DIR:=/tmp/runtime-root}"
+: "${WAYLAND_DISPLAY:=wayland-0}"
+: "${LANG:=es_ES.UTF-8}"
+
+exec chroot "$R" /usr/bin/env -i \
+    HOME=/root USER=root LOGNAME=root SHELL=/bin/bash \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    LANG="$LANG" XDG_SESSION_TYPE=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland \
+    /usr/share/antigravity/antigravity \
+        --no-sandbox \
+        --ozone-platform=wayland \
+        --enable-features=UseOzonePlatform,WaylandWindowDecorations \
+        --enable-wayland-ime \
+        --disable-gpu \
+        --password-store=basic \
+        "$@" >>"$LOG" 2>&1

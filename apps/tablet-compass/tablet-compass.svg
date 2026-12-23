@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="cbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#263238"/>
+      <stop offset="100%" stop-color="#102027"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#cbg)"/>
+  <circle cx="64" cy="64" r="44" fill="#1c272e" stroke="#4fc3f7" stroke-width="4"/>
+  <!-- Aguja Norte (roja) -->
+  <polygon points="64,24 75,64 53,64" fill="#ef5350"/>
+  <!-- Aguja Sur (blanca) -->
+  <polygon points="64,104 75,64 53,64" fill="#eceff1"/>
+  <circle cx="64" cy="64" r="6" fill="#263238" stroke="#ffffff" stroke-width="2.5"/>
+</svg>

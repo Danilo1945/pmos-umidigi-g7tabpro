@@ -28,7 +28,14 @@ STATE_FILE = '/var/lib/upower_fg_state.json'
 
 Q_MAX_MAH = 8080.0
 ENERGY_FULL_WH = 30.70  # 8080 mAh * 3.8 V nominal
-R_METER_OHM = 0.070     # FG_METER_RESISTANCE = 70 mOhm en DTS oficial
+# Nota: medicion real en BATADC/PTIM (delta_V/delta_I = 88.6 mOhm, ptim_resist_get = 77 mOhm)
+# confirma que la resistencia ya corresponde a R_bat de OCV_PROFILE_T1 (~85-118 mOhm) sin sumar 70 mOhm extra.
+CHG_CV_MV = 4400        # battery_cv = 4400000 uV en DTS oficial (celda LiHV 4.40V)
+CHG_MIVR_MV = 4400      # input_voltage_limit = 4400 mV (protege adaptadores debiles sin cortar carga)
+CHG_AC_CURR_MA = 3000   # ac_charger_current / ac_charger_input_current = 3000 mA en DTS oficial
+CHG_PC_CURR_MA = 2000   # limite seguro para puertos USB de PC (protegido ademas por MIVR)
+UDC_STATE_PATH = '/sys/class/udc/musb-hdrc/state'
+BAT_TEMP_PATH = f'{BAT_PSY_DIR}/temp'
 
 SOUND_PLUG = '/usr/share/sounds/oxygen/stereo/power-plug.ogg'
 SOUND_UNPLUG = '/usr/share/sounds/oxygen/stereo/power-unplug.ogg'
@@ -58,19 +65,38 @@ OCV_PROFILE_T1 = [
     (35880, 5.0, 981),  (35226, 4.0, 1014), (34285, 3.0, 1068), (32622, 2.0, 1215), (31794, 1.0, 1180),
 ]
 
+def _get_boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id', 'r') as f:
+            return f.read().strip()
+    except Exception:
+        return ''
+
+BOOT_ID = _get_boot_id()
+
+def _boottime():
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except Exception:
+        return time.monotonic()
+
 _smoothed_soc = None
 _displayed_soc = None
-_last_soc_step_ts = 0.0
+_last_soc_step_mono = 0.0
 _q_anchor_mah = None
 _car_anchor_mah = None
 _last_car_mah = None
-_idle_since_ts = None
-_last_state_save_ts = 0.0
+_idle_since_mono = None
+_last_state_save_mono = 0.0
+_last_chg_kick_mono = 0.0
+_last_tick_boot = None
+_last_diag_mono = 0.0
 _vbat_window = []
 _tick_counter = 0
 _last_charging = None
+_last_chg_mode = None
 _shared_props = None
-_last_telemetry_ts = 0.0
+_last_telemetry_mono = 0.0
 
 def read_val(path):
     try:
@@ -197,63 +223,141 @@ def read_coulomb_mah():
         return int(raw) / 10.0
     return None
 
-def load_fg_state(current_car_mah):
+def is_pc_usb_connected():
+    """Devuelve True si el controlador USB gadget esta enumerado por un host PC."""
+    st = (read_val(UDC_STATE_PATH) or '').strip().lower()
+    return st == 'configured'
+
+def read_battery_temp_c():
+    """Lee la temperatura real de la celda en grados Celsius (fallback 25.0C)."""
+    raw = read_val(BAT_TEMP_PATH)
+    if raw and raw.lstrip('-').isdigit():
+        t = int(raw) / 10.0
+        if -20.0 <= t <= 85.0:
+            return t
+    raw2 = read_val(f'{BAT_PSY_DIR}/temperature')
+    if raw2 and raw2.lstrip('-').isdigit():
+        t = float(int(raw2))
+        if -20.0 <= t <= 85.0:
+            return t
+    return 25.0
+
+def load_fg_state(current_car_mah, ocv_soc):
+    """Solo restaura el ancla guardada si pertenece al MISMO arranque (boot_id) y coincide razonablemente con OCV."""
     try:
         if os.path.exists(STATE_FILE):
             with open(STATE_FILE, 'r') as f:
                 st = json.load(f)
-            age = time.time() - float(st.get('ts', 0))
+            if BOOT_ID and st.get('boot_id') != BOOT_ID:
+                return None, None
             saved_car = float(st.get('car_mah', 0))
             saved_q = float(st.get('q_mah', 0))
-            if 0 <= age <= 1800 and abs(current_car_mah - saved_car) <= 600.0 and 80.0 <= saved_q <= Q_MAX_MAH:
+            saved_soc = (saved_q / Q_MAX_MAH) * 100.0
+            if (
+                abs(current_car_mah - saved_car) <= 600.0
+                and 80.0 <= saved_q <= Q_MAX_MAH
+                and abs(ocv_soc - saved_soc) <= 15.0
+            ):
                 return saved_q, saved_car
     except Exception:
         pass
     return None, None
 
-def save_fg_state(q_mah, car_mah):
-    global _last_state_save_ts
-    now = time.time()
-    if now - _last_state_save_ts < 15.0:
+def save_fg_state(q_mah, car_mah, force=False):
+    global _last_state_save_mono
+    now_m = time.monotonic()
+    if not force and (now_m - _last_state_save_mono) < 15.0:
         return
-    _last_state_save_ts = now
+    _last_state_save_mono = now_m
     try:
-        with open(STATE_FILE, 'w') as f:
-            json.dump({'ts': now, 'q_mah': round(q_mah, 2), 'car_mah': round(car_mah, 2)}, f)
+        tmp_path = STATE_FILE + '.tmp'
+        with open(tmp_path, 'w') as f:
+            json.dump({
+                'boot_id': BOOT_ID,
+                'ts': time.time(),
+                'mono': round(now_m, 2),
+                'q_mah': round(q_mah, 2),
+                'car_mah': round(car_mah, 2),
+            }, f)
+        os.replace(tmp_path, STATE_FILE)
     except Exception:
         pass
 
 def manage_hardware_charging():
-    global _tick_counter, _last_charging
+    global _tick_counter, _last_charging, _last_chg_kick_mono, _last_chg_mode
     _tick_counter += 1
     ensure_charger_modules()
     write_val(PATH_INIT, 1)
 
     vbus_mv = read_vbus_mv()
     usb_present = (vbus_mv >= 4100)
+    now_m = time.monotonic()
 
     if os.path.exists(CHG_DIR):
         online_str = read_val(f'{CHG_DIR}/online') or '0'
         status_str = (read_val(f'{CHG_DIR}/status') or '').lower()
 
         if usb_present:
-            need_kick = (
-                online_str != '1' or
-                ('charging' not in status_str and 'full' not in status_str) or
-                'not' in status_str or
-                (_tick_counter % 10 == 1)
-            )
-            if need_kick:
+            is_pc = is_pc_usb_connected()
+            temp_c = read_battery_temp_c()
+
+            # Proteccion termica JEITA basada en DTS oficial (T1=0C, T2=10C, T3=45C, T4=50C)
+            allow_charge = True
+            if temp_c <= 0.0 or temp_c >= 52.0:
+                allow_charge = False
+                target_cv, target_aicr, target_ichg = 4240, 500, 500
+                mode_tag = f'JEITA-STOP({temp_c:.1f}C)'
+            elif temp_c >= 45.0:
+                target_cv, target_aicr, target_ichg = 4240, 1500, 1500
+                mode_tag = f'JEITA-WARM({temp_c:.1f}C)'
+            elif temp_c < 10.0:
+                target_cv, target_aicr, target_ichg = 4350, 1500, 1000
+                mode_tag = f'JEITA-COLD({temp_c:.1f}C)'
+            else:
+                target_cv = CHG_CV_MV
+                if is_pc:
+                    target_aicr = CHG_PC_CURR_MA
+                    target_ichg = CHG_PC_CURR_MA
+                    mode_tag = 'PC-USB-2A'
+                else:
+                    target_aicr = CHG_AC_CURR_MA
+                    target_ichg = CHG_AC_CURR_MA
+                    mode_tag = 'WALL-FAST-3A'
+
+            cur_cv = read_val(f'{CHG_DIR}/constant_charge_voltage') or ''
+            cur_aicr = read_val(f'{CHG_DIR}/input_current_limit') or ''
+            cur_ichg = read_val(f'{CHG_DIR}/constant_charge_current') or ''
+            cur_mivr = read_val(f'{CHG_DIR}/input_voltage_limit') or ''
+
+            # Solo escribir online=1 cuando realmente paso de 0 -> 1 (evita relanzar BC1.2 constantemente)
+            if online_str != '1':
                 write_val(f'{CHG_DIR}/online', 1)
-                write_val(f'{CHG_DIR}/constant_charge_voltage', 4350)
-                write_val(f'{CHG_DIR}/input_current_limit', 2000)
-                write_val(f'{CHG_DIR}/constant_charge_current', 2000)
-                write_val(f'{CHG_DIR}/status', 1)
-            charging = True
+
+            params_mismatch = (
+                cur_cv != str(target_cv)
+                or cur_aicr != str(target_aicr)
+                or cur_ichg != str(target_ichg)
+                or cur_mivr != str(CHG_MIVR_MV)
+            )
+            status_stopped = allow_charge and (('charging' not in status_str and 'full' not in status_str) or 'not' in status_str)
+            wdt_refresh = (now_m - _last_chg_kick_mono) >= 24.0
+
+            if params_mismatch or status_stopped or wdt_refresh or mode_tag != _last_chg_mode:
+                write_val(f'{CHG_DIR}/input_voltage_limit', CHG_MIVR_MV)
+                write_val(f'{CHG_DIR}/constant_charge_voltage', target_cv)
+                write_val(f'{CHG_DIR}/input_current_limit', target_aicr)
+                write_val(f'{CHG_DIR}/constant_charge_current', target_ichg)
+                write_val(f'{CHG_DIR}/status', 1 if allow_charge else 0)
+                _last_chg_kick_mono = now_m
+                if mode_tag != _last_chg_mode:
+                    print(f'[UPower] Cargador modo={mode_tag} VBUS={vbus_mv}mV CV={target_cv}mV AICR={target_aicr}mA ICHG={target_ichg}mA T={temp_c:.1f}C', flush=True)
+                    _last_chg_mode = mode_tag
+            charging = allow_charge
         else:
             if online_str != '0' or ('charging' in status_str and 'not' not in status_str):
                 write_val(f'{CHG_DIR}/status', 0)
                 write_val(f'{CHG_DIR}/online', 0)
+            _last_chg_mode = None
             charging = False
     else:
         charging = usb_present
@@ -314,8 +418,18 @@ def read_vbat_mv():
     return win_sorted[len(win_sorted) // 2]
 
 def compute_telemetry(charging):
-    global _smoothed_soc, _displayed_soc, _last_soc_step_ts
-    global _q_anchor_mah, _car_anchor_mah, _last_car_mah, _idle_since_ts
+    global _smoothed_soc, _displayed_soc, _last_soc_step_mono
+    global _q_anchor_mah, _car_anchor_mah, _last_car_mah, _idle_since_mono
+    global _last_tick_boot, _last_diag_mono
+
+    now_m = time.monotonic()
+    now_boot = _boottime()
+    dt_boot = (now_boot - _last_tick_boot) if _last_tick_boot is not None else 0.0
+    _last_tick_boot = now_boot
+    woke_from_sleep = (dt_boot >= 20.0)
+    if woke_from_sleep:
+        # Limpiar ventana de voltaje tras suspender para medir voltaje reposado real
+        _vbat_window.clear()
 
     v_mv = read_vbat_mv()
     if v_mv is None:
@@ -324,113 +438,152 @@ def compute_telemetry(charging):
     ibat_signed_ma, has_hw_cur = read_signed_ibat_ma(charging)
     ibat_abs_ma = abs(ibat_signed_ma)
     chg_status = (read_val(f'{CHG_DIR}/status') or '').lower() if os.path.exists(CHG_DIR) else ''
-    is_full_hw = charging and (v_mv >= 4340) and ('full' in chg_status or (has_hw_cur and ibat_signed_ma < 180.0))
+    is_full_hw = charging and (v_mv >= 4375) and ('full' in chg_status or (has_hw_cur and 0.0 <= ibat_signed_ma < 220.0))
 
-    # Estimación OCV con compensación IR completa (R_bat del perfil + R_meter 70 mOhm)
+    # Estimacion OCV usando R_bat real del perfil (verificado en vivo: delta_V/delta_I ~ 88 mOhm, PTIM = 77 mOhm)
     approx_soc = calc_soc_mv(float(v_mv))
     r_bat_ohm = lookup_rbat_ohm(approx_soc)
     if is_full_hw:
         v_ocv = max(float(v_mv), 4382.9)
     elif ibat_signed_ma > 20.0:
-        v_ocv = max(3179.4, float(v_mv) - (ibat_signed_ma * 0.120))
+        v_ocv = max(3179.4, float(v_mv) - (ibat_signed_ma * r_bat_ohm))
     elif ibat_signed_ma < -20.0:
-        r_total = r_bat_ohm + R_METER_OHM
-        v_ocv = min(4382.9, float(v_mv) + (ibat_abs_ma * r_total))
+        v_ocv = min(4382.9, float(v_mv) + (ibat_abs_ma * r_bat_ohm))
     else:
         v_ocv = float(v_mv)
 
     ocv_soc = calc_soc_mv(v_ocv)
-    now = time.time()
     car_mah = read_coulomb_mah()
+    urgent_sync = False
 
     if car_mah is not None:
         if _q_anchor_mah is None or _car_anchor_mah is None:
-            saved_q, saved_car = load_fg_state(car_mah)
+            saved_q, saved_car = load_fg_state(car_mah, ocv_soc)
             if saved_q is not None:
                 _q_anchor_mah = saved_q
                 _car_anchor_mah = saved_car
             else:
                 _q_anchor_mah = (ocv_soc / 100.0) * Q_MAX_MAH
                 _car_anchor_mah = car_mah
-        elif _last_car_mah is not None and abs(car_mah - _last_car_mah) > 300.0:
-            # Si el contador hardware FGADC se resetea o salta por reinicio de driver, reanclar sin salto en UI
-            cur_q = max(80.0, min(Q_MAX_MAH, (_smoothed_soc / 100.0) * Q_MAX_MAH)) if _smoothed_soc is not None else (ocv_soc / 100.0) * Q_MAX_MAH
-            _q_anchor_mah = cur_q
-            _car_anchor_mah = car_mah
+        elif _last_car_mah is not None:
+            delta_car = car_mah - _last_car_mah
+            # Solo considerar reset de hardware si el salto es fisicamente imposible (>1500 mAh en <60s)
+            # NUNCA descartar la descarga ocurrida durante suspension s2idle.
+            if abs(delta_car) > 1500.0 and dt_boot < 60.0:
+                print(f'[UPower] Reset FGADC detectado (delta_car={delta_car:.1f}mAh en {dt_boot:.1f}s), reanclando a OCV={ocv_soc:.1f}%', flush=True)
+                _q_anchor_mah = (ocv_soc / 100.0) * Q_MAX_MAH
+                _car_anchor_mah = car_mah
+                urgent_sync = True
 
         _last_car_mah = car_mah
         q_now_mah = max(80.0, min(Q_MAX_MAH, _q_anchor_mah + (car_mah - _car_anchor_mah)))
         raw_soc = (q_now_mah / Q_MAX_MAH) * 100.0
 
-        # Calibración en carga completa real
+        # Calibracion en carga completa real (CV=4400 mV, corriente baja)
         if is_full_hw:
             _q_anchor_mah = Q_MAX_MAH
             _car_anchor_mah = car_mah
             raw_soc = 100.0
         else:
-            # Solo recalibrar ancla suavemente si está en reposo estable (sin sag de carga alta) y diverge > 5%
-            if has_hw_cur and ibat_abs_ma < 420.0:
-                if _idle_since_ts is None:
-                    _idle_since_ts = now
-                elif (now - _idle_since_ts) >= 20.0 and abs(ocv_soc - raw_soc) > 5.0:
+            # Al despertar de suspension, la celda estuvo en reposo: cruzar coulombios con OCV reposado
+            if woke_from_sleep and abs(ocv_soc - raw_soc) > 6.0:
+                target_q = (ocv_soc / 100.0) * Q_MAX_MAH
+                q_now_mah = q_now_mah + 0.50 * (target_q - q_now_mah)
+                _q_anchor_mah = q_now_mah
+                _car_anchor_mah = car_mah
+                raw_soc = (q_now_mah / Q_MAX_MAH) * 100.0
+                urgent_sync = True
+
+            # Recalibracion continua por deriva OCV (funciona tanto en reposo como con pantalla activa)
+            div = abs(ocv_soc - raw_soc)
+            outside_flat = (ocv_soc < 20.0 or ocv_soc > 60.0)
+            can_recal = (
+                (has_hw_cur and ibat_abs_ma < 550.0 and div > 5.0)
+                or (has_hw_cur and ibat_abs_ma < 1300.0 and ((outside_flat and div > 7.0) or div > 12.0))
+            )
+            if can_recal:
+                if _idle_since_mono is None:
+                    _idle_since_mono = now_m
+                elif (now_m - _idle_since_mono) >= 20.0:
+                    blend = 0.35 if div > 15.0 else 0.20
                     target_q = (ocv_soc / 100.0) * Q_MAX_MAH
-                    q_now_mah = q_now_mah + 0.25 * (target_q - q_now_mah)
+                    q_now_mah = q_now_mah + blend * (target_q - q_now_mah)
                     _q_anchor_mah = q_now_mah
                     _car_anchor_mah = car_mah
                     raw_soc = (q_now_mah / Q_MAX_MAH) * 100.0
-                    _idle_since_ts = now
+                    _idle_since_mono = now_m
             else:
-                _idle_since_ts = None
+                _idle_since_mono = None
 
-            # Protección crítica de corte por bajo voltaje real (con corriente real compensada)
-            if v_ocv < 3420.0 and raw_soc > 6.0:
-                raw_soc = max(1.0, ocv_soc)
-                _q_anchor_mah = (raw_soc / 100.0) * Q_MAX_MAH
-                _car_anchor_mah = car_mah
+            # Proteccion critica de voltaje bajo real (evita apagado subito mostrando porcentaje alto)
+            if not charging and (v_mv < 3500 or v_ocv < 3620.0):
+                if raw_soc > (ocv_soc + 2.0):
+                    raw_soc = max(1.0, ocv_soc)
+                    _q_anchor_mah = (raw_soc / 100.0) * Q_MAX_MAH
+                    _car_anchor_mah = car_mah
+                    urgent_sync = True
 
-        save_fg_state(q_now_mah, car_mah)
+        save_fg_state(q_now_mah, car_mah, force=(woke_from_sleep or urgent_sync))
     else:
         raw_soc = ocv_soc
 
-    if _smoothed_soc is None or _displayed_soc is None:
+    if _smoothed_soc is None or _displayed_soc is None or woke_from_sleep or urgent_sync:
         _smoothed_soc = float(raw_soc)
         _displayed_soc = max(1, min(100, int(_smoothed_soc + 0.5)))
-        _last_soc_step_ts = now
+        _last_soc_step_mono = now_m
     else:
-        alpha = 0.25 if car_mah is not None else 0.08
+        alpha = 0.25 if car_mah is not None else 0.12
         _smoothed_soc = alpha * float(raw_soc) + (1.0 - alpha) * _smoothed_soc
         diff = _smoothed_soc - float(_displayed_soc)
 
-        if (now - _last_soc_step_ts) >= 20.0:
+        if abs(diff) >= 8.0 and (now_m - _last_soc_step_mono) >= 5.0:
+            # Convergencia acelerada si hay gran diferencia real (evita quedarse rezagado minutos)
+            step = max(-3, min(3, int(diff / 2.0)))
+            if step == 0:
+                step = 1 if diff > 0 else -1
+            _displayed_soc = max(1, min(100, _displayed_soc + step))
+            _last_soc_step_mono = now_m
+        elif (now_m - _last_soc_step_mono) >= 15.0:
             if charging:
                 if is_full_hw and _displayed_soc < 100:
                     _displayed_soc += 1
-                    _last_soc_step_ts = now
+                    _last_soc_step_mono = now_m
                 elif diff >= 0.75 and _displayed_soc < 100:
                     _displayed_soc += 1
-                    _last_soc_step_ts = now
+                    _last_soc_step_mono = now_m
                 elif diff <= -1.5 and _displayed_soc > 1:
                     _displayed_soc -= 1
-                    _last_soc_step_ts = now
+                    _last_soc_step_mono = now_m
             else:
                 if diff <= -0.75 and _displayed_soc > 1:
                     _displayed_soc -= 1
-                    _last_soc_step_ts = now
-                elif diff >= 3.0:
-                    _displayed_soc = max(1, min(100, int(_smoothed_soc + 0.5)))
-                    _last_soc_step_ts = now
+                    _last_soc_step_mono = now_m
+                elif diff >= 3.0 and _displayed_soc < 100:
+                    _displayed_soc += 1
+                    _last_soc_step_mono = now_m
 
     soc = _displayed_soc
     write_val(PATH_UI_SOC, soc)
+
+    if woke_from_sleep or urgent_sync or (now_m - _last_diag_mono) >= 60.0:
+        _last_diag_mono = now_m
+        print(
+            f'[UPower] V={v_mv}mV OCV={v_ocv:.0f}mV({ocv_soc:.1f}%) I={ibat_signed_ma:+.0f}mA '
+            f'CAR={car_mah if car_mah is not None else -1:.1f}mAh raw={raw_soc:.1f}% UI={soc}% '
+            f'chg={charging} dt={dt_boot:.0f}s',
+            flush=True
+        )
+
     return soc, v_mv / 1000.0, ibat_signed_ma, is_full_hw
 
 def build_shared_properties(force=False):
-    global _shared_props, _last_telemetry_ts
-    now_f = time.time()
-    if not force and _shared_props is not None and (now_f - _last_telemetry_ts) < 2.2:
+    global _shared_props, _last_telemetry_mono
+    now_m = time.monotonic()
+    if not force and _shared_props is not None and (now_m - _last_telemetry_mono) < 2.2:
         return _shared_props
 
-    _last_telemetry_ts = now_f
+    _last_telemetry_mono = now_m
+    now_f = time.time()
     charging = manage_hardware_charging()
     soc, volts, ibat_signed_ma, is_full_hw = compute_telemetry(charging)
     ibat_abs_ma = abs(ibat_signed_ma)

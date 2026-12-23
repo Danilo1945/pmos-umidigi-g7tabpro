@@ -746,6 +746,7 @@ static void apply_dock_mode(AppState *app) {
 void keyboard_set_visible(AppState *app, bool visible) {
     struct KeyboardState *ks = app->kbd;
     if (!ks) return;
+    bool was_visible = ks->visible;
     ks->visible = visible;
     if (visible) {
         rebuild_all(app);
@@ -763,9 +764,44 @@ void keyboard_set_visible(AppState *app, bool visible) {
                             ks->right.width, ks->right.height,
                             0, ks->right.margin_side, ks->right.margin_bottom, 0);
     if (visible) {
+        if (was_visible) {
+            /* Force re-stacking on top of any newly opened overlay alert/modal */
+            shm_surface_raise(&ks->left.surf);
+            shm_surface_raise(&ks->right.surf);
+        }
         keyboard_render_half(app, false, -1);
         keyboard_render_half(app, true, -1);
     }
+}
+
+void keyboard_raise_if_visible(AppState *app) {
+    struct KeyboardState *ks = app->kbd;
+    if (!ks || !ks->visible) return;
+    shm_surface_raise(&ks->left.surf);
+    shm_surface_raise(&ks->right.surf);
+}
+
+bool keyboard_hit_screen_point(AppState *app, double px, double py, int margin) {
+    struct KeyboardState *ks = app->kbd;
+    if (!ks || !ks->visible) return false;
+    int sw = app->screen_w > 0 ? app->screen_w : 1200;
+    int sh = app->screen_h > 0 ? app->screen_h : 1920;
+
+    if (ks->left.width > 0 && ks->left.height > 0) {
+        double lx1 = (double)(ks->left.margin_side - margin);
+        double lx2 = (double)(ks->left.margin_side + ks->left.width + margin);
+        double ly1 = (double)(sh - ks->left.margin_bottom - ks->left.height - margin);
+        double ly2 = (double)(sh - ks->left.margin_bottom + margin);
+        if (px >= lx1 && px <= lx2 && py >= ly1 && py <= ly2) return true;
+    }
+    if (ks->right.width > 0 && ks->right.height > 0) {
+        double rx1 = (double)(sw - ks->right.margin_side - ks->right.width - margin);
+        double rx2 = (double)(sw - ks->right.margin_side + margin);
+        double ry1 = (double)(sh - ks->right.margin_bottom - ks->right.height - margin);
+        double ry2 = (double)(sh - ks->right.margin_bottom + margin);
+        if (px >= rx1 && px <= rx2 && py >= ry1 && py <= ry2) return true;
+    }
+    return false;
 }
 
 void keyboard_reposition_for_screen(AppState *app) {

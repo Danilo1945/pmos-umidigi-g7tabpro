@@ -7,6 +7,13 @@ echo "=========================================================="
 echo "  Inicializando Wi-Fi MediaTek MT6631 (WMT + STP + gen4m) "
 echo "=========================================================="
 
+# Evitar ejecuciones concurrentes que corrompan la calibración RF/EMI de ConnSys MT6631
+if ! mkdir /tmp/wmt_wifi_start.lock 2>/dev/null; then
+    echo "[*] wmt_wifi_start.sh ya está en ejecución; omitiendo ejecución duplicada."
+    exit 0
+fi
+trap 'rmdir /tmp/wmt_wifi_start.lock 2>/dev/null || true' EXIT
+
 # 1. Nodos de comunicacion estaticos (stpbt=192, stpgps=191, stpwmt=190)
 rm -f /dev/stpbt /dev/stpgps
 [ ! -c /dev/stpwmt ] && mknod -m 666 /dev/stpwmt c 190 0
@@ -55,13 +62,17 @@ fi
 COMPAT="/android_compat"
 [ ! -d "$COMPAT" ] && [ -d "/sysroot/android_compat" ] && COMPAT="/sysroot/android_compat"
 
-# 4. Inicializacion de hardware y deteccion de chip MT6631
-if [ -x /usr/bin/wmt_init_complete ] || [ -x /bin/wmt_init_complete ]; then
-    echo "[1/4] Ejecutando wmt_init_complete (MT6631 / MT6789)..."
-    wmt_init_cmd="/usr/bin/wmt_init_complete"
-    [ ! -x "$wmt_init_cmd" ] && wmt_init_cmd="/bin/wmt_init_complete"
-    $wmt_init_cmd 0x6631 >/tmp/wmt_init_complete.log 2>&1 || true
-    echo "    -> wmt_init_complete finalizado (ret=$?)"
+# 4. Inicializacion de hardware y deteccion de chip MT6631 (SOLO si wmt_launcher no está activo; NUNCA ejecutar MODULE_CLEANUP si ya está inicializado)
+if ! pgrep -f wmt_launcher >/dev/null 2>&1; then
+    if [ -x /usr/bin/wmt_init_complete ] || [ -x /bin/wmt_init_complete ]; then
+        echo "[1/4] Ejecutando wmt_init_complete (MT6631 / MT6789)..."
+        wmt_init_cmd="/usr/bin/wmt_init_complete"
+        [ ! -x "$wmt_init_cmd" ] && wmt_init_cmd="/bin/wmt_init_complete"
+        $wmt_init_cmd 0x6631 >/tmp/wmt_init_complete.log 2>&1 || true
+        echo "    -> wmt_init_complete finalizado (ret=$?)"
+    fi
+else
+    echo "[1/4] ConnSys/wmt_launcher ya inicializado; omitiendo wmt_init_complete para evitar reset EMI."
 fi
 
 # 5. Lanzar wmt_launcher oficial si no está ya en ejecución (NUNCA matarlo si ya está activo para evitar reset de EMI)
@@ -93,10 +104,15 @@ chmod 666 /dev/wmtWifi 2>/dev/null || true
 load_m wlan_drv_gen4m_6789.ko
 sleep 1.5
 
-# 7. Encender radio Wi-Fi vía CharDev
-echo "[4/4] Encendiendo radio Wi-Fi (/dev/wmtWifi)..."
-echo 1 > /dev/wmtWifi 2>/dev/null || true
-sleep 2.5
+# 7. Encender radio Wi-Fi vía CharDev y esperar a que termine la calibración RF
+if ! ip link show wlan0 >/dev/null 2>&1; then
+    echo "[4/4] Encendiendo radio Wi-Fi (/dev/wmtWifi)..."
+    echo 1 > /dev/wmtWifi 2>/dev/null || true
+    for _w in $(seq 1 24); do
+        ip link show wlan0 >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+fi
 
 # 8. Verificar interfaz wlan0 e integrar con NetworkManager / udev
 if ip link show wlan0 >/dev/null 2>&1; then

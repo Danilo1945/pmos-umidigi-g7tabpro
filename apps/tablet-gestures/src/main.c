@@ -353,9 +353,17 @@ int main(void) {
     int wl_fd = wl_display_get_fd(app.g.display);
     while (g_running) {
         while (wl_display_prepare_read(app.g.display) != 0) {
-            wl_display_dispatch_pending(app.g.display);
+            if (wl_display_dispatch_pending(app.g.display) < 0) {
+                g_running = 0;
+                break;
+            }
         }
-        wl_display_flush(app.g.display);
+        if (!g_running) break;
+
+        if (wl_display_flush(app.g.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app.g.display);
+            break;
+        }
 
         uint64_t now = monotonic_ms();
         bool animating = edge_surface_tick(&app.left, now) |
@@ -365,17 +373,30 @@ int main(void) {
         if (app.left.dirty) edge_surface_render(&app.left);
         if (app.right.dirty) edge_surface_render(&app.right);
         if (app.bottom.dirty) edge_surface_render(&app.bottom);
-        wl_display_flush(app.g.display);
+        if (wl_display_flush(app.g.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app.g.display);
+            break;
+        }
 
         struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
         int timeout = animating ? 16 : -1;
         int ret = poll(&pfd, 1, timeout);
+        if (ret < 0) {
+            wl_display_cancel_read(app.g.display);
+            if (errno == EINTR) continue;
+            break;
+        }
         if (ret > 0 && (pfd.revents & POLLIN)) {
-            wl_display_read_events(app.g.display);
-            wl_display_dispatch_pending(app.g.display);
+            if (wl_display_read_events(app.g.display) < 0) break;
+            if (wl_display_dispatch_pending(app.g.display) < 0) break;
         } else {
             wl_display_cancel_read(app.g.display);
-            if (ret < 0 && errno != EINTR) break;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP)) {
+            break;
+        }
+        if (wl_display_get_error(app.g.display) != 0) {
+            break;
         }
     }
 

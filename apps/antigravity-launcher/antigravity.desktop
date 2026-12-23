@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Antigravity
+Comment=Antigravity IDE
+GenericName=IDE
+Exec=/usr/local/bin/antigravity %F
+Icon=antigravity
+Terminal=false
+Type=Application
+Categories=Development;IDE;
+StartupNotify=true
+StartupWMClass=Antigravity
+X-Purism-FormFactor=Workstation;Mobile;

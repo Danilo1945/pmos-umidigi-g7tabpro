@@ -1,5 +1,7 @@
 #include "longpress.h"
+#include "bubble.h"
 #include "input_virt.h"
+#include "keyboard.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -142,9 +144,11 @@ int longpress_get_timer_fd(AppState *app) {
     return (app && app->longpress) ? app->longpress->timer_fd : -1;
 }
 
-static void emit_right_click(AppState *app, struct LongPressState *lp) {
-    double rx = (double)(lp->cur_x - lp->min_x) / (double)(lp->max_x - lp->min_x);
-    double ry = (double)(lp->cur_y - lp->min_y) / (double)(lp->max_y - lp->min_y);
+static void evdev_to_norm(AppState *app, struct LongPressState *lp,
+                          int32_t raw_x, int32_t raw_y,
+                          double *out_nx, double *out_ny) {
+    double rx = (double)(raw_x - lp->min_x) / (double)(lp->max_x - lp->min_x);
+    double ry = (double)(raw_y - lp->min_y) / (double)(lp->max_y - lp->min_y);
     if (rx < 0.0) rx = 0.0; else if (rx > 1.0) rx = 1.0;
     if (ry < 0.0) ry = 0.0; else if (ry > 1.0) ry = 1.0;
 
@@ -169,6 +173,13 @@ static void emit_right_click(AppState *app, struct LongPressState *lp) {
         default:
             break;
     }
+    *out_nx = nx;
+    *out_ny = ny;
+}
+
+static void emit_right_click(AppState *app, struct LongPressState *lp) {
+    double nx = 0.0, ny = 0.0;
+    evdev_to_norm(app, lp, lp->cur_x, lp->cur_y, &nx, &ny);
 
     uint32_t ax = (uint32_t)(nx * 10000.0);
     uint32_t ay = (uint32_t)(ny * 10000.0);
@@ -227,10 +238,34 @@ void longpress_on_evdev_ready(AppState *app) {
                             if (lp->active_slots > 0) lp->active_slots--;
                         }
                         if (lp->active_slots == 0) {
+                            bool was_pending = lp->pending_click;
                             cancel_tracking(lp);
-                            if (lp->pending_click) {
+                            if (was_pending) {
                                 lp->pending_click = false;
                                 emit_right_click(app, lp);
+                            } else if (now_ms() - app->last_own_touch_ms > 120) {
+                                double nx = 0.0, ny = 0.0;
+                                evdev_to_norm(app, lp, lp->cur_x, lp->cur_y, &nx, &ny);
+                                int sw = app->screen_w > 0 ? app->screen_w : 1200;
+                                int sh = app->screen_h > 0 ? app->screen_h : 1920;
+                                double lx = nx * (double)sw;
+                                double ly = ny * (double)sh;
+                                if (bubble_hit_screen_point(app, lx, ly, 32)) {
+                                    /* Una alerta/modal OVERLAY robó el toque sobre la burbuja: re-elevar encima */
+                                    fprintf(stderr, "[tablet-osk] Burbuja tapada por alerta modal en (%.0f, %.0f): elevando encima.\n", lx, ly);
+                                    bubble_raise(app, true);
+                                    keyboard_raise_if_visible(app);
+                                    wl_display_flush(app->display);
+                                } else if (keyboard_hit_screen_point(app, lx, ly, 16)) {
+                                    /* Una alerta/modal OVERLAY robó el toque sobre el teclado: re-elevar encima */
+                                    fprintf(stderr, "[tablet-osk] Teclado tapado por alerta modal en (%.0f, %.0f): elevando encima.\n", lx, ly);
+                                    bubble_raise(app, false);
+                                    keyboard_raise_if_visible(app);
+                                    wl_display_flush(app->display);
+                                } else {
+                                    /* Toque externo (ej. abrir alerta Wi-Fi/Polkit): re-elevar burbuja/teclado encima del modal (swap atómico sin parpadeo) */
+                                    app_schedule_overlay_raise(app, 320);
+                                }
                             }
                         }
                     }

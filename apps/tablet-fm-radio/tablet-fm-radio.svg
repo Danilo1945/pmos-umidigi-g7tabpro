@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e88e5"/>
+      <stop offset="100%" stop-color="#0d47a1"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)"/>
+  <!-- Antena -->
+  <line x1="34" y1="42" x2="94" y2="20" stroke="#e3f2fd" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="96" cy="19" r="5" fill="#90caf9"/>
+  <!-- Cuerpo de la radio -->
+  <rect x="22" y="42" width="84" height="60" rx="12" fill="#ffffff" fill-opacity="0.95"/>
+  <!-- Dial -->
+  <rect x="30" y="50" width="44" height="18" rx="4" fill="#0d47a1"/>
+  <line x1="56" y1="52" x2="56" y2="66" stroke="#ff5252" stroke-width="3" stroke-linecap="round"/>
+  <!-- Altavoz -->
+  <circle cx="88" cy="72" r="14" fill="#bbdefb"/>
+  <circle cx="88" cy="72" r="9" fill="#1565c0"/>
+  <!-- Botones -->
+  <circle cx="38" cy="84" r="6" fill="#1976d2"/>
+  <circle cx="56" cy="84" r="6" fill="#42a5f5"/>
+</svg>

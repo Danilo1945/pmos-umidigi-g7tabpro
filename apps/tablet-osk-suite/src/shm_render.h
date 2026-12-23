@@ -60,6 +60,7 @@ void shm_surface_update_layout(ShmSurface *s, uint32_t anchor,
                                int mt, int mr, int mb, int ml);
 void shm_surface_set_exclusive_zone(ShmSurface *s, int zone);
 void shm_surface_set_layer(ShmSurface *s, uint32_t layer);
+void shm_surface_raise(ShmSurface *s);
 typedef struct {
     int x;
     int y;

@@ -69,7 +69,31 @@ Mediante análisis con **REA + Ghidra 12.2** sobre `mt6358_battery.ko`, `libfgau
 
 ---
 
-## 5. Archivos en este Directorio
+## 5. Evolución v6: Precisión Real Post-Suspensión (`s2idle`), Carga Rápida 3A/4.40V y Protección JEITA
+
+### Diagnóstico de Fallos Corregidos
+1. **Pérdida de descarga durante suspensión y falsos 90%**:
+   - `upower_battery_provider.py` descartaba el delta de `coulomb_get` si `|ΔCAR| > 300 mAh` al despertar de `s2idle`, reanclando al `_smoothed_soc` viejo.
+   - `load_fg_state()` usaba `time.time()` contra `/var/lib/last_valid_time`, pudiendo restaurar porcentajes antiguos tras arranques en frío.
+   - La compensación IR en descarga sumaba `R_METER_OHM = 70 mΩ` extra sobre `R_bat`, cuando la medición directa en `BATADC` (`ΔV/ΔI = 88.6 mΩ`) y `ptim_resist_get` (`77 mΩ`) confirman que el valor real corresponde únicamente a `R_bat` (`85–118 mΩ`).
+   - En `tablet_power_daemon.py`, los despertares internos de `alarmtimer` (`mt6358_battery` cada 60 s) hacían que `sleep_tablet()` llamara ciegamente a `wake_tablet()`, encendiendo pantalla y Wi-Fi en bucle hasta agotar la batería.
+2. **Carga lenta en cargador de pared**:
+   - `constant_charge_voltage` estaba limitado a `4350 mV` en lugar del valor de fábrica del DTS (`battery_cv = 4400 mV`), entrando en fase CV prematuramente (~80%) e impidiendo llegar al 100% real (`4382.9 mV`).
+   - `input_current_limit` y `constant_charge_current` estaban fijados a `2000 mA` en vez del valor de fábrica para adaptador AC (`3000 mA`), y `kick_hardware_charger()` escribía `online=1` cada 2 s en Standby, relanzando `mt6375_chg_bc12_work_func` continuamente.
+
+### Solución v6 en Producción (`upower_battery_provider.py` + `tablet_power_daemon.py`)
+- **Telemetría de energía exacta (`CLOCK_BOOTTIME` + `monotonic()` + `boot_id`)**:
+  - Conserva el consumo real de coulombios durante `s2idle`, cruza con OCV reposado al despertar (sin doble conteo de `70 mΩ`, error verificado `< 5 mV`), valida `boot_id` para no restaurar estado de arranques previos y aplica corte rápido ante voltaje crítico (`< 3500 mV` bajo carga o `OCV < 3620 mV`).
+- **Carga rápida MT6375 de fábrica + JEITA**:
+  - Detecta automáticamente PC USB (`/sys/class/udc/musb-hdrc/state == configured` → `2000 mA / 4400 mV`) vs cargador de pared (`3000 mA / 4400 mV`, protegido por `MIVR = 4400 mV`).
+  - Protección térmica JEITA leyendo `/sys/class/power_supply/battery/temp` (`< 10°C`: 1A, `10–45°C`: 3A/4.40V, `45–52°C`: 1.5A/4.24V, `≤ 0°C` o `≥ 52°C`: pausa).
+  - Eliminado el spam de `online=1` (solo se escribe al pasar de `0 -> 1`; refresco del WDT de 40 s cada `20–24 s`).
+- **Suspensión `s2idle` real sin despertares fantasma**:
+  - `_run_s2idle_loop()` distingue botón físico `KEY_POWER` (enciende pantalla), conexión de cargador (entra en Smart Charging Standby a 3A/4.40V) y despertares internos `alarmtimer`/RTC (vuelve a `s2idle` sin encender pantalla).
+
+---
+
+## 6. Archivos en este Directorio
 - `upower_battery_provider.py`: Proveedor D-Bus maestro de `org.freedesktop.UPower` con Coulomb Counting real (`mtk-gauge`), perfil 8080 mAh y carga MT6375.
 - `tablet_battery_daemon.py`: Demonio anterior con audio y bind mount.
 - `battery_daemon.c` & `battery_table.h`: Implementación en C de alto rendimiento sin sobrecarga.

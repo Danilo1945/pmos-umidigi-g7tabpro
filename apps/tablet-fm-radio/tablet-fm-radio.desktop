@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Radio FM
+Comment=Sintonizador de Radio FM hardware MT6631/MT6789
+Exec=/usr/bin/tablet-fm-radio
+Icon=tablet-fm-radio
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Tuner;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

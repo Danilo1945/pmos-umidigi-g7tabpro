@@ -400,6 +400,19 @@ void app_cancel_bubble_hide(AppState *app) {
     timerfd_settime(app->bubble_tfd, 0, &its, NULL);
 }
 
+void app_schedule_overlay_raise(AppState *app, int delay_ms) {
+    if (!app || app->raise_tfd < 0) return;
+    struct itimerspec its = {0};
+    if (delay_ms > 0) {
+        app->raise_stage = 1;
+        its.it_value.tv_sec = delay_ms / 1000;
+        its.it_value.tv_nsec = (long)(delay_ms % 1000) * 1000000L;
+    } else {
+        app->raise_stage = 0;
+    }
+    timerfd_settime(app->raise_tfd, 0, &its, NULL);
+}
+
 static void sync_squeekboard_status(AppState *app) {
     FILE *fp = popen("gsettings get org.gnome.desktop.a11y.applications screen-keyboard-enabled 2>/dev/null", "r");
     if (fp) {
@@ -484,6 +497,7 @@ int main(int argc, char **argv) {
 
     app.repeat_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     app.bubble_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    app.raise_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 
     sigset_t mask;
     sigemptyset(&mask);
@@ -510,15 +524,16 @@ int main(int argc, char **argv) {
     int wl_fd = wl_display_get_fd(app.display);
     int lp_ev_fd = longpress_get_ev_fd(&app);
     int lp_tfd = longpress_get_timer_fd(&app);
-    struct pollfd pfds[6] = {
+    struct pollfd pfds[7] = {
         {.fd = wl_fd,          .events = POLLIN},
         {.fd = app.repeat_tfd, .events = POLLIN},
         {.fd = app.bubble_tfd, .events = POLLIN},
         {.fd = sig_fd,         .events = POLLIN},
+        {.fd = app.raise_tfd,  .events = POLLIN},
         {.fd = lp_ev_fd,       .events = POLLIN},
         {.fd = lp_tfd,         .events = POLLIN},
     };
-    nfds_t nfds = (lp_ev_fd >= 0 && lp_tfd >= 0) ? 6 : 4;
+    nfds_t nfds = (lp_ev_fd >= 0 && lp_tfd >= 0) ? 7 : 5;
 
     while (app.running) {
         while (wl_display_prepare_read(app.display) != 0) {
@@ -573,11 +588,35 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (nfds == 6) {
-            if (pfds[4].revents & POLLIN) {
+        if (pfds[4].revents & POLLIN) {
+            uint64_t exp = 0;
+            if (read(app.raise_tfd, &exp, sizeof(exp)) > 0) {
+                bool any_touch = false;
+                for (int i = 0; i < MAX_TOUCHES; i++) {
+                    if (app.touches[i].active) { any_touch = true; break; }
+                }
+                uint64_t tnow = now_ms();
+                if (!any_touch && !bubble_is_interacting(&app) && (tnow - app.last_raise_ms >= 250)) {
+                    app.last_raise_ms = tnow;
+                    bubble_raise(&app, false);
+                    keyboard_raise_if_visible(&app);
+                }
+                if (app.raise_stage == 1) {
+                    app.raise_stage = 2;
+                    struct itimerspec its = {0};
+                    its.it_value.tv_nsec = 550 * 1000000L;
+                    timerfd_settime(app.raise_tfd, 0, &its, NULL);
+                } else {
+                    app.raise_stage = 0;
+                }
+            }
+        }
+
+        if (nfds == 7) {
+            if (pfds[5].revents & POLLIN) {
                 longpress_on_evdev_ready(&app);
             }
-            if (pfds[5].revents & POLLIN) {
+            if (pfds[6].revents & POLLIN) {
                 longpress_on_timer_ready(&app);
             }
         }
@@ -605,6 +644,7 @@ int main(int argc, char **argv) {
 
     close(app.repeat_tfd);
     close(app.bubble_tfd);
+    close(app.raise_tfd);
     close(sig_fd);
     unlink(pid_path);
     if (lock_fd >= 0) close(lock_fd);

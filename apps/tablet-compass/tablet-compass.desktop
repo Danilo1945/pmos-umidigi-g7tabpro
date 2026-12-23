@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Brujula
+Comment=Brujula magnetica y nivel de inclinacion hardware (SCP)
+Exec=/usr/bin/tablet-compass
+Icon=tablet-compass
+Terminal=false
+Type=Application
+Categories=Utility;Maps;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;
