@@ -772,9 +772,39 @@ def _set_wdt_pet_paused(paused=True):
     except Exception:
         pass
 
+_waydroid_frozen = False
+
+def _set_heavy_apps_frozen(freeze=True):
+    """Congela/descongela Waydroid (LXC), phoc y tablet-rotate-suggest durante s2idle para eliminar consumo en despertares internos."""
+    global _waydroid_frozen
+    try:
+        if freeze:
+            subprocess.call("killall -STOP phoc tablet-rotate-suggest 2>/dev/null || true", shell=True)
+            if subprocess.run("pgrep -f 'lxc-start.*waydroid' >/dev/null 2>&1", shell=True).returncode == 0:
+                subprocess.call("lxc-freeze -P /var/lib/waydroid/lxc -n waydroid 2>/dev/null || true", shell=True)
+                _waydroid_frozen = True
+                print("[*] Contenedor Waydroid congelado (lxc-freeze) para s2idle.", flush=True)
+        else:
+            if _waydroid_frozen:
+                subprocess.call("lxc-unfreeze -P /var/lib/waydroid/lxc -n waydroid 2>/dev/null || true", shell=True)
+                _waydroid_frozen = False
+            subprocess.call("killall -CONT phoc tablet-rotate-suggest 2>/dev/null || true", shell=True)
+    except Exception:
+        pass
+
+def _read_last_resume_reason():
+    try:
+        with open("/sys/kernel/wakeup_reasons/last_resume_reason", "r") as f:
+            return f.read().strip().replace("\n", " | ")
+    except Exception:
+        return ""
+
 def _run_s2idle_loop():
     """Entra en s2idle y reingresa automáticamente ante despertares espurios (alarmtimer/RTC/gauge) sin encender pantalla."""
     global _sleeping_in_kernel, _in_s2idle_loop, _resume_lock_until, _bt_was_running, _wifi_disabled_by_s2idle
+
+    # Congelar Waydroid, phoc y rotate-suggest antes de s2idle profundo
+    _set_heavy_apps_frozen(freeze=True)
 
     # Desactivar Bluetooth y Wi-Fi antes de s2idle profundo
     bt_check = subprocess.run("pgrep -f tablet_bt_daemon.py >/dev/null 2>&1", shell=True)
@@ -800,7 +830,7 @@ def _run_s2idle_loop():
         while not is_screen_on:
             _power_key_wake_event.clear()
             print("[*] Entrando en /sys/power/state -> mem (s2idle, WDT desarmado)...", flush=True)
-            t_start = time.monotonic()
+            t_start_boot = time.clock_gettime(time.CLOCK_BOOTTIME)
             _sleeping_in_kernel = True
             slept = enter_kernel_s2idle()
             _sleeping_in_kernel = False
@@ -812,8 +842,9 @@ def _run_s2idle_loop():
             # Dar 0.60s al hilo principal para entregar KEY_POWER (incluye debounce de 100-250ms de hall.ko)
             if _power_key_wake_event.wait(timeout=0.60):
                 _resume_lock_until = time.monotonic() + 1.5
-                print("[*] Hardware despertó de s2idle por botón Power!", flush=True)
+                print("[*] Hardware despertó de s2idle por botón Power/Hall!", flush=True)
                 _set_wdt_pet_paused(paused=False)
+                _set_heavy_apps_frozen(freeze=False)
                 wake_tablet()
                 return
 
@@ -825,14 +856,16 @@ def _run_s2idle_loop():
                 return
 
             # Despertar interno/espurio (p. ej. alarmtimer de mt6358_battery o RTC): volver a dormir SIN encender pantalla
-            elapsed = time.monotonic() - t_start
-            print(f"[*] Despertar interno tras {elapsed:.1f}s en s2idle (sin Power ni cargador): reingresando en s2idle...", flush=True)
-            if elapsed < 2.0:
+            elapsed_real = time.clock_gettime(time.CLOCK_BOOTTIME) - t_start_boot
+            reason = _read_last_resume_reason()
+            print(f"[*] Despertar interno tras {elapsed_real:.1f}s reales en s2idle (motivo='{reason}'): reingresando en s2idle...", flush=True)
+            if elapsed_real < 2.0:
                 time.sleep(1.5)
     finally:
         _sleeping_in_kernel = False
         _in_s2idle_loop = False
         _set_wdt_pet_paused(paused=False)
+        _set_heavy_apps_frozen(freeze=False)
         _emit_prepare_for_sleep(False)
 
 def enter_deep_sleep_from_standby(reason="etapa2"):
