@@ -88,9 +88,9 @@ static ReturnVoidStub hooked_get(void* this_ptr, void* buffer, const MetadataTyp
         const native_handle_t* h = reinterpret_cast<const native_handle_t*>(buffer);
         if (h && h->numFds >= 1 && h->data[0] >= 0) {
             uint64_t count = 1;
-            // Check HandleMeta magic 'MALI' at ints[0], num_planes at ints[7]
-            if (h->numInts >= 8 && static_cast<uint32_t>(h->data[h->numFds]) == 0x4D414C49u) {
-                uint32_t np = static_cast<uint32_t>(h->data[h->numFds + 7]);
+            // Check HandleMeta magic 'MALI' at ints[0], num_planes at ints[35] (after hw_pad[28])
+            if (h->numInts >= 36 && static_cast<uint32_t>(h->data[h->numFds]) == 0x4D414C49u) {
+                uint32_t np = static_cast<uint32_t>(h->data[h->numFds + 35]);
                 if (np >= 1 && np <= 4) count = np;
             }
             int64_t payload[5] = { static_cast<int64_t>(count), h->data[0], h->data[0], h->data[0], h->data[0] };

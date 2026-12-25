@@ -146,7 +146,8 @@ static int wait_and_close_fence(int fence_fd) {
     do {
         ret = poll(&pfd, 1, 3000);
     } while (ret == -1 && errno == EINTR);
-    close(fence_fd);
+    // Do NOT close(fence_fd) here: acquire_fence is owned by Gralloc4Mapper::lock (unique_fd);
+    // closing it here triggers fdsan SIGABRT in Android 13 (e.g. TikTok Surface::lock).
     return (ret > 0) ? 0 : -errno;
 }
 
@@ -455,8 +456,10 @@ int32_t cros_gralloc_driver::allocate(const cros_gralloc_buffer_descriptor* desc
         meta.plane_size[1] = uv_size;
         total_size = y_size + uv_size;
     } else if (drm_fmt == DRM_FORMAT_YVU420) {
-        uint32_t y_stride = align_up(w, 64);
-        uint32_t c_stride = align_up(w / 2, 64);
+        // Align Y stride to 128 so c_stride = y_stride / 2 satisfies both Android YV12 spec
+        // (ALIGN(y_stride/2, 16)) and Mali 64-byte alignment simultaneously.
+        uint32_t y_stride = align_up(w, 128);
+        uint32_t c_stride = y_stride / 2;
         uint32_t y_size = y_stride * h;
         uint32_t c_size = c_stride * (h / 2);
         meta.num_planes = 3;
