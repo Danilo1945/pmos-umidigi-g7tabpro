@@ -597,19 +597,47 @@ def ensure_mtk_wifi_interface(force=False):
     finally:
         _wifi_recover_lock.release()
 
+def _emit_prepare_for_sleep(sleeping):
+    """Notifica PrepareForSleep(bool) en org.freedesktop.login1 para despertar/dormir NetworkManager."""
+    if login1_dbus_conn:
+        try:
+            from gi.repository import GLib
+            login1_dbus_conn.emit_signal(
+                None, '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
+                'PrepareForSleep', GLib.Variant('(b)', (bool(sleeping),))
+            )
+        except Exception:
+            pass
+
 def set_wifi_radio(on=True):
-    """Activa o desactiva el radio Wi-Fi y apaga /dev/wmtWifi antes de s2idle para cerrar MTK-BTIF."""
-    state = "on" if on else "off"
+    """Activa o desactiva el radio Wi-Fi y sincroniza /dev/wmtWifi + rfkill + NetworkManager."""
+    nm_bin = "/usr/bin/nmcli" if os.path.exists("/usr/bin/nmcli") else "chroot /sysroot /usr/bin/nmcli"
+    rfkill_bin = "/usr/sbin/rfkill" if os.path.exists("/usr/sbin/rfkill") else "rfkill"
     try:
-        if on and not os.path.exists("/sys/class/net/wlan0"):
-            ensure_mtk_wifi_interface(force=True)
-        subprocess.call(f"chroot /sysroot /usr/bin/nmcli radio wifi {state} 2>/dev/null || nmcli radio wifi {state} 2>/dev/null || ip link set wlan0 {'up' if on else 'down'} 2>/dev/null || true", shell=True)
-        if not on and os.path.exists("/dev/wmtWifi"):
-            try:
-                subprocess.run(["/bin/sh", "-c", "echo 0 > /dev/wmtWifi"], timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.3)
-            except Exception:
-                pass
+        if on:
+            _emit_prepare_for_sleep(False)
+            time.sleep(0.15)
+            if os.path.exists("/dev/wmtWifi"):
+                try:
+                    subprocess.run(["/bin/sh", "-c", "echo 1 > /dev/wmtWifi"], timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(0.4)
+                except Exception:
+                    pass
+            if not os.path.exists("/sys/class/net/wlan0"):
+                ensure_mtk_wifi_interface(force=True)
+            subprocess.call(f"{rfkill_bin} unblock wifi 2>/dev/null || true", shell=True)
+            subprocess.call("ip link set wlan0 up 2>/dev/null || true", shell=True)
+            subprocess.call(f"{nm_bin} networking on 2>/dev/null || true", shell=True)
+            subprocess.call(f"{nm_bin} radio wifi on 2>/dev/null || true", shell=True)
+            subprocess.call(f"{nm_bin} device set wlan0 managed yes 2>/dev/null || true", shell=True)
+        else:
+            subprocess.call(f"{nm_bin} radio wifi off 2>/dev/null || ip link set wlan0 down 2>/dev/null || true", shell=True)
+            if os.path.exists("/dev/wmtWifi"):
+                try:
+                    subprocess.run(["/bin/sh", "-c", "echo 0 > /dev/wmtWifi"], timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(0.3)
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -756,16 +784,7 @@ def _run_s2idle_loop():
 
     _wifi_disabled_by_s2idle = True
     set_wifi_radio(on=False)
-
-    if login1_dbus_conn:
-        try:
-            from gi.repository import GLib
-            login1_dbus_conn.emit_signal(
-                None, '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
-                'PrepareForSleep', GLib.Variant('(b)', (True,))
-            )
-        except Exception:
-            pass
+    _emit_prepare_for_sleep(True)
 
     set_cpu_and_gpu_power(active=False)
     subprocess.call("sync", shell=True)
@@ -814,6 +833,7 @@ def _run_s2idle_loop():
         _sleeping_in_kernel = False
         _in_s2idle_loop = False
         _set_wdt_pet_paused(paused=False)
+        _emit_prepare_for_sleep(False)
 
 def enter_deep_sleep_from_standby(reason="etapa2"):
     """Pasa de Etapa 1 (Pantalla apagada / Smart Charging Standby) a Etapa 2 (s2idle profundo)."""
@@ -956,18 +976,9 @@ def wake_tablet():
     target_b = max(MIN_SAFE_BRIGHTNESS, min(MAX_SAFE_BRIGHTNESS, saved_backlight_level))
     set_backlight_hardware(target_b)
 
-    # 6. Reactivar Wi-Fi y Bluetooth en segundo plano para no retrasar el encendido de pantalla
+    # 6. Emitir PrepareForSleep(False) ANTES de reactivar Wi-Fi/BT para que NetworkManager salga de 'asleep'
+    _emit_prepare_for_sleep(False)
     threading.Thread(target=_restore_radios_async, daemon=True).start()
-
-    if login1_dbus_conn:
-        try:
-            from gi.repository import GLib
-            login1_dbus_conn.emit_signal(
-                None, '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
-                'PrepareForSleep', GLib.Variant('(b)', (False,))
-            )
-        except Exception:
-            pass
 
     # 7. Verificación post-wake en segundo plano por si Phosh reconfigura el monitor al despertar
     threading.Thread(target=_post_wake_verify, daemon=True).start()
